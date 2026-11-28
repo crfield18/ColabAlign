@@ -1,9 +1,9 @@
 '''Progressive profile-merge MSA construction and consensus/representative selection.'''
 
-from math import inf
 from pathlib import Path
 from shutil import copyfile
 from collections import Counter
+from textwrap import wrap
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
@@ -203,13 +203,8 @@ def merge_profiles(profile_a, profile_b, library, gap_open=6.0, gap_extend=1.0):
 
 def build_cluster_guide_tree(members, tmmatrix):
     '''Build a hierarchical-clustering guide tree from pairwise TM-scores.'''
-    n = len(members)
-    dist = np.zeros((n, n), dtype=np.float64)
-    for i, a in enumerate(members):
-        for j, b in enumerate(members):
-            if i < j:
-                d = 1.0 - float(tmmatrix.loc[a, b])
-                dist[i, j] = dist[j, i] = max(d, 0.0)
+    # squareform(checks=False) reads only the upper triangle, so the diagonal is ignored.
+    dist = np.clip(1.0 - tmmatrix.loc[members, members].to_numpy(dtype=np.float64), 0.0, None)
     return linkage(squareform(dist, checks=False), method='average')
 
 
@@ -341,18 +336,13 @@ def _is_match(c1, c2):
 
 def find_nearest_sequence(aligned_sequences, consensus):
     '''Find the aligned sequence with the highest match score against the consensus.'''
-    best = {'record_name': '', 'sequence': '', 'score': -inf, 'max_score': len(consensus)}
-    for name, seq in aligned_sequences.items():
-        score = sum(
-            1 if _is_match(cons_char, seq_char) else -1
-            for cons_char, seq_char in zip(consensus, seq)
-        )
-        if score > best['score']:
-            best = {
-                'record_name': name, 'sequence': seq,
-                'score': score, 'max_score': len(consensus),
-            }
-    return best
+    def score(seq):
+        return sum(1 if _is_match(c, s) else -1 for c, s in zip(consensus, seq))
+
+    # max() keeps the first of equal scores, as before.
+    name, seq = max(aligned_sequences.items(), key=lambda item: score(item[1]))
+    return {'record_name': name, 'sequence': seq, 'score': score(seq),
+            'max_score': len(consensus)}
 
 
 def write_afasta(aligned_sequences, path, width=80):
@@ -360,8 +350,8 @@ def write_afasta(aligned_sequences, path, width=80):
     with open(path, 'w', encoding='utf-8') as f:
         for name, seq in aligned_sequences.items():
             f.write(f'>{name}\n')
-            for i in range(0, len(seq), width):
-                f.write(f'{seq[i:i+width]}\n')
+            # break_on_hyphens=False: '-' is a gap here, not a word break.
+            f.writelines(f'{line}\n' for line in wrap(seq, width, break_on_hyphens=False))
 
 
 
@@ -385,10 +375,7 @@ def _write_cluster_outputs(pdb_dir, cluster_num, threshold, aligned, consensus):
     consensus_path = pdb_dir.joinpath(
         f'threshold_{threshold}_cluster_{cluster_num}_consensus.afasta'
     )
-    with open(consensus_path, 'w', encoding='utf-8') as f:
-        f.write('>consensus\n')
-        for i in range(0, len(consensus), 80):
-            f.write(f'{consensus[i:i+80]}\n')
+    write_afasta({'consensus': consensus}, consensus_path)
 
 
 def _copy_cluster_outputs(source_dir, threshold, cluster_num, target_dir, target_threshold,

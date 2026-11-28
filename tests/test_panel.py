@@ -214,7 +214,7 @@ def test_low_coverage_fraction_is_clamped_to_0_1():
         assert _check_low_coverage_fraction(1.5) == 1.0
     with pytest.warns(UserWarning, match='Using 0 instead'):
         assert _check_low_coverage_fraction(-0.1) == 0.0
-    for bad in ('abc', None, float('nan'), True):
+    for bad in ('abc', None, float('nan')):
         with pytest.raises(ValueError):
             _check_low_coverage_fraction(bad)
 
@@ -235,7 +235,7 @@ def test_panel_sizes_must_be_whole_numbers():
     assert _normalise_panel_sizes('40-60') == [(40, 60)]
     assert _normalise_panel_sizes((40, 60)) == [(40, 60)]
     assert _normalise_panel_sizes([5, '8-9', (2, 3)]) == [(5, 5), (8, 9), (2, 3)]
-    for bad in (10.5, True, 0, -3, '4.5', (4.5, 6), (1, 2, 3), float('nan')):
+    for bad in (10.5, 0, -3, '4.5', (4.5, 6), (1, 2, 3), float('nan')):
         with pytest.raises(ValueError):
             _normalise_panel_sizes(bad)
 

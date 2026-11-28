@@ -1,7 +1,6 @@
 '''Dendrogram construction, tree clustering, and per-cluster structural superposition.'''
 
 import hashlib
-from math import isnan
 from pathlib import Path
 from shutil import copy
 import subprocess
@@ -12,6 +11,7 @@ from Bio import Phylo
 from Bio.Phylo.TreeConstruction import DistanceTreeConstructor, DistanceMatrix
 from Bio.PDB import PDBParser, PDBIO
 
+from .common import select_medoid
 from .panel import format_threshold
 
 
@@ -29,32 +29,14 @@ class StructureAligner:  # pylint: disable=too-few-public-methods
         if input_file.suffix not in ('.pdb', '.cif'):
             raise ValueError(f'Invalid file extension: {input_file.suffix}. Expected .pdb or .cif')
 
-    @staticmethod
-    def _apply_transform(atom, rotation_matrix, translation_vector):
-        '''Apply the rotation/translation transform to a single atom's coordinates.'''
-        new_coord = np.dot(rotation_matrix, atom.get_coord()) + translation_vector.flatten()
-        atom.set_coord(new_coord)
-
-    def _transform_atom(self, atom, rotation_matrix, translation_vector):
-        '''Apply the transform to an atom, handling disordered (altloc) atoms.'''
-        if atom.is_disordered():
-            for altloc in atom.disordered_get_id_list():
-                child = atom.disordered_get(altloc)
-                self._apply_transform(child, rotation_matrix, translation_vector)
-        else:
-            self._apply_transform(atom, rotation_matrix, translation_vector)
-
     def transform_coords(self) -> Path:
         '''Parse the input structure, apply the transform to every atom, and save it.'''
         parser = PDBParser(QUIET=True)
         io = PDBIO()
         structure = parser.get_structure('structure', self.input_file)
 
-        rotation_matrix = self.transform_matrix[:, 1:4].reshape((3, 3))
-        translation_vector = self.transform_matrix[:, 0].reshape((1, 3))
-
-        for atom in structure.get_atoms():
-            self._transform_atom(atom, rotation_matrix, translation_vector)
+        # USalign gives x' = t + R x; Biopython applies x' = x @ rot + tran, so pass R.T.
+        structure.transform(self.transform_matrix[:, 1:4].T, self.transform_matrix[:, 0])
 
         io.set_structure(structure)
         io.save(str(self.output_file))
@@ -88,11 +70,7 @@ def grow_tree(tmmatrix: pd.DataFrame, model_list, results_path: Path):
     key_path.unlink(missing_ok=True)
     print('Generating structural dendrogram.')
 
-    lower_tri_df = distances_df.where(np.tril(np.ones(distances_df.shape)).astype(bool))
-    lower_tri_lists = [
-        [value for value in row if not isnan(value)]
-        for row in lower_tri_df.values.tolist()
-    ]
+    lower_tri_lists = [row[:i + 1] for i, row in enumerate(distances_df.to_numpy().tolist())]
 
     tm_matrix = DistanceMatrix(
         names=names,
@@ -145,12 +123,6 @@ def _copy_unclustered_members(member_names, files_by_stem, models_path, cluster_
                  cluster_output_dir.joinpath(original_file.name))
 
 
-def _select_medoid(tmmatrix: pd.DataFrame, member_names):
-    '''Pick the member with the highest mean TM-score to the rest of the cluster.'''
-    sub_matrix = tmmatrix.loc[list(member_names), list(member_names)]
-    return sub_matrix.mean(axis=0).idxmax()
-
-
 def _superpose_member(
     name, reference_model_name, pair_store, files_by_stem, models_path, cluster_output_dir
     ):
@@ -185,7 +157,7 @@ def _process_cluster(cluster_num, member_names, ctx, cluster_output_dir):
     # Medoid selection: highest MEAN TM-score to the rest of the cluster,
     # not the single highest pairwise TM-score to any one member (which
     # can pick an atypical structure).
-    reference_model_name = _select_medoid(tmmatrix, member_names)
+    reference_model_name = select_medoid(tmmatrix, member_names)
 
     ref_file = files_by_stem.get(reference_model_name)
     if ref_file is None:

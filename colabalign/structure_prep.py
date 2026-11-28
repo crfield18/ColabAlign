@@ -1,7 +1,6 @@
 '''Prepare input structures (chain splitting, .cif conversion, filtering) for alignment.'''
 
 import csv
-import hashlib
 import shutil
 import subprocess
 import tarfile
@@ -13,7 +12,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from Bio.PDB import PDBParser, PDBIO
 from tqdm.auto import tqdm as tqdm_auto
 
-from .common import file_contains_protein, chunks, process_context
+from .common import chunks, content_hash, file_contains_protein, process_context
 
 
 STRUCTURE_SUFFIXES = ('.pdb', '.cif')
@@ -110,15 +109,6 @@ def _extract_archive_members(archive_path: Path, extract_dir: Path):
         return []
     print(f'Extracted {len(extracted)} structure file(s) from {archive_path.name}.')
     return extracted
-
-
-def content_hash(path: Path) -> str:
-    '''Full sha256 hex digest of a file's contents.'''
-    digest = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for block in iter(lambda: f.read(1 << 20), b''):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 DUPLICATES_CSV_COLUMNS = (
@@ -252,10 +242,8 @@ def _run_beem(beem_path: Path, cif_file: Path, work_dir: Path):
         '-outfmt=2',
         f'-p={cif_file.stem}'
     ]
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          cwd=work_dir) as process:
-        stdout, stderr = process.communicate()
-    return stdout, stderr
+    result = subprocess.run(cmd, capture_output=True, cwd=work_dir, check=False)
+    return result.stdout, result.stderr
 
 
 def _safe_copy_destination(dst: Path, src: Path) -> Path:
@@ -358,7 +346,7 @@ def _copy_and_convert_models(model_list, models_path: Path, beem_path: Path, cor
     Returns {input model path: [chain file names it produced]}.
     '''
     chunk_count = min(int(cores), len(model_list)) or 1
-    jobs = list(chunks(model_list, chunk_count))
+    jobs = chunks(model_list, chunk_count)
 
     total_bar = tqdm_auto(total=len(model_list), desc='Preparing structures',
                            unit=' structure', dynamic_ncols=True, leave=True)

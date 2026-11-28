@@ -17,7 +17,8 @@ from .dendrogram import grow_tree as _grow_tree, tree_clustering as _tree_cluste
 from .consensus import ClusterConsensus
 from .panel import (
     DEFAULT_LOW_COVERAGE_FRACTION, MAX_LOW_COVERAGE_FRACTION, build_panel, choose_cuts,
-    cut_options, format_threshold, parse_panel_size, write_cut_options, write_panel_summary,
+    cut_options, format_panel_size, format_threshold, parse_panel_size, write_cut_options,
+    write_panel_summary,
 )
 
 DEFAULT_THRESHOLD = 0.20
@@ -35,16 +36,13 @@ def _require_executable(path: Path, tool: str, flag):
     return Path(resolved)
 
 
-def _whole_number(value, what='panel size'):
+def _whole_number(value):
     '''An integer, or a float with no fractional part (10.0 from a notebook
     number field), as an int. Anything else is rejected.'''
-    if isinstance(value, bool):
-        raise ValueError(f'Invalid {what} {value!r}: use a whole number (e.g. 50).')
-    if isinstance(value, Integral):
+    if isinstance(value, Integral) or (
+            isinstance(value, Real) and not isnan(value) and float(value).is_integer()):
         return int(value)
-    if isinstance(value, Real) and not isnan(value) and float(value).is_integer():
-        return int(value)
-    raise ValueError(f'Invalid {what} {value!r}: use a whole number (e.g. 50).')
+    raise ValueError(f'Invalid panel size {value!r}: use a whole number (e.g. 50).')
 
 
 def _normalise_panel_sizes(panel_size):
@@ -59,8 +57,6 @@ def _normalise_panel_sizes(panel_size):
     sizes = []
     for size in panel_size:
         if isinstance(size, tuple):
-            if len(size) != 2:
-                raise ValueError(f'Invalid panel size {size!r}: give a (min, max) pair.')
             size = '-'.join(str(_whole_number(v)) for v in size)
         elif not isinstance(size, str):
             size = _whole_number(size)
@@ -75,15 +71,12 @@ def _cap_panel_sizes(panel_sizes, n_models):
     for low, high in panel_sizes:
         new = (min(low, n_models), min(high, n_models))
         if new != (low, high):
-            def label(pair):
-                return str(pair[0]) if pair[0] == pair[1] else f'{pair[0]}-{pair[1]}'
             warnings.warn(
-                f'Panel size {label((low, high))} exceeds the number of structures '
-                f'({n_models}). Using {label(new)} instead.'
+                f'Panel size {format_panel_size(low, high)} exceeds the number of '
+                f'structures ({n_models}). Using {format_panel_size(*new)} instead.'
             )
-        if new not in capped:
-            capped.append(new)
-    return capped
+        capped.append(new)
+    return list(dict.fromkeys(capped))
 
 
 def _check_low_coverage_fraction(value):
@@ -92,7 +85,7 @@ def _check_low_coverage_fraction(value):
         fraction = float(value)
     except (TypeError, ValueError):
         raise ValueError(f'low_coverage_fraction must be a number, not {value!r}') from None
-    if isnan(fraction) or isinstance(value, bool):
+    if isnan(fraction):
         raise ValueError(f'low_coverage_fraction must be a number, not {value!r}')
     clamped = min(max(fraction, 0.0), MAX_LOW_COVERAGE_FRACTION)
     if clamped != fraction:

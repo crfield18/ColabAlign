@@ -1,26 +1,20 @@
 '''Shared constants and PDB parsing utilities, used by both structure_prep.py
 and consensus.py so they can't silently drift apart from each other.'''
 
+import hashlib
 import multiprocessing
 import sys
 
-AA_STANDARD = {
-    'ALA', 'ARG', 'ASN', 'ASP', 'CYS', 'GLN', 'GLU', 'GLY', 'HIS', 'ILE',
-    'LEU', 'LYS', 'MET', 'PHE', 'PRO', 'SER', 'THR', 'TRP', 'TYR', 'VAL',
-}
+from Bio.Data.PDBData import protein_letters_3to1, protein_letters_3to1_extended
 
+AA_STANDARD = set(protein_letters_3to1)
+
+# selenomethionine (MSE) is compatible with US-align using the flag: -het 2
 AA_MODIFIED_USALIGN_COMPATIBLE = {'MSE'}
 
 AA_CODES = AA_STANDARD | AA_MODIFIED_USALIGN_COMPATIBLE
 
-# selenomethionine (MSE) is compatible with US-align using the flag: -het 2
-THREE_TO_ONE = {
-    'ALA': 'A', 'ARG': 'R', 'ASN': 'N', 'ASP': 'D', 'CYS': 'C',
-    'GLN': 'Q', 'GLU': 'E', 'GLY': 'G', 'HIS': 'H', 'ILE': 'I',
-    'LEU': 'L', 'LYS': 'K', 'MET': 'M', 'PHE': 'F', 'PRO': 'P',
-    'SER': 'S', 'THR': 'T', 'TRP': 'W', 'TYR': 'Y', 'VAL': 'V',
-    'MSE': 'M',
-}
+THREE_TO_ONE = {code: protein_letters_3to1_extended[code] for code in AA_CODES}
 
 def process_context():
     '''Multiprocessing context for every ColabAlign worker pool.
@@ -34,13 +28,21 @@ def process_context():
 
 
 def chunks(lst, n):
-    '''Yield n roughly-equal chunks from the list, for distributing work
-    across a fixed number of worker processes.'''
-    avg = len(lst) / n
-    last = 0
-    while last < len(lst):
-        yield lst[int(last):int(last + avg)]
-        last += avg
+    '''Deal the list into n chunks whose sizes differ by at most one, for
+    distributing work across a fixed number of worker processes.'''
+    return [lst[i::n] for i in range(min(n, len(lst)))]
+
+
+def content_hash(path) -> str:
+    '''Full sha256 hex digest of a file's contents.'''
+    with open(path, 'rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def select_medoid(tmmatrix, member_names):
+    '''The member with the highest mean TM-score to the rest of the cluster.'''
+    sub_matrix = tmmatrix.loc[list(member_names), list(member_names)]
+    return sub_matrix.mean(axis=0).idxmax()
 
 
 def file_contains_protein(pdb_path):

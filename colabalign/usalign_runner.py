@@ -75,7 +75,7 @@ def _extract_rotation_matrix(lines):
 
     data_rows, row_idx = [], start + 2
     while len(data_rows) < 3 and row_idx < len(lines):
-        parts = [p for p in lines[row_idx].split(' ') if p]
+        parts = lines[row_idx].split()
         if len(parts) >= 5:
             data_rows.append(parts[1:5])
         row_idx += 1

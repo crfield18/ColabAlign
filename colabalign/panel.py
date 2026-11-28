@@ -19,12 +19,13 @@ clustering the tree can produce, without running TreeCluster for each one.
 import csv
 from dataclasses import dataclass, field
 from math import floor, inf
+from textwrap import wrap
 
 import numpy as np
 import pandas as pd
 from Bio import Phylo
 
-from .common import extract_sequence
+from .common import extract_sequence, select_medoid
 
 DEFAULT_LOW_COVERAGE_FRACTION = 0.0
 MAX_LOW_COVERAGE_FRACTION = 1.0
@@ -53,14 +54,14 @@ def parse_panel_size(text):
     return low, high
 
 
+def format_panel_size(low, high):
+    '''(50, 50) -> "50", (40, 60) -> "40-60".'''
+    return str(low) if low == high else f'{low}-{high}'
+
+
 def format_threshold(threshold):
     '''Two decimals where exact (0.20 -> "0.20"), otherwise as many as needed.'''
-    threshold = float(threshold)
-    for decimals in range(2, 13):
-        text = f'{threshold:.{decimals}f}'
-        if float(text) == threshold:
-            return text
-    return repr(threshold)
+    return np.format_float_positional(float(threshold), min_digits=2)
 
 
 def low_coverage_count(n_clusters, fraction, n_available):
@@ -69,7 +70,7 @@ def low_coverage_count(n_clusters, fraction, n_available):
     if fraction <= 0:
         return 0
     if fraction >= 1:
-        return max(0, n_available)
+        return n_available
     wanted = floor(fraction * n_clusters / (1 - fraction) + 0.5)
     return max(0, min(wanted, n_available))
 
@@ -176,7 +177,7 @@ def choose_cuts(options, panel_sizes):
     highest threshold) is kept, so the fewest structures are left unclustered.'''
     chosen = {}
     for low, high in panel_sizes:
-        label = str(low) if low == high else f'{low}-{high}'
+        label = format_panel_size(low, high)
         hits = [o for o in options if low <= o.panel_size <= high]
         if not hits:
             def gap(option):
@@ -234,11 +235,6 @@ def add_low_coverage(tmmatrix, panel, n_additions, candidates):
     return added
 
 
-def _medoid(tmmatrix, members):
-    sub = tmmatrix.loc[list(members), list(members)]
-    return sub.mean(axis=0).idxmax()
-
-
 # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
 def build_panel(threshold_str, clusters, representatives, tmmatrix, low_coverage_fraction,
                 models_by_name, out_dir, requested=None):
@@ -254,7 +250,7 @@ def build_panel(threshold_str, clusters, representatives, tmmatrix, low_coverage
         if entry is not None:
             name, role = entry['record_name'], 'cluster_representative'
         else:
-            name, role = _medoid(tmmatrix, members), 'cluster_medoid'
+            name, role = select_medoid(tmmatrix, members), 'cluster_medoid'
             print(f'Warning: no consensus representative for cluster {cluster_num} at '
                   f'threshold {threshold_str}; using its medoid ({name}) in the panel.')
         rows.append({'structure': name, 'role': role, 'cluster': cluster_num,
@@ -297,8 +293,7 @@ def build_panel(threshold_str, clusters, representatives, tmmatrix, low_coverage
         for row in rows:
             sequence = extract_sequence(models_by_name[row['structure']])
             handle.write(f'>{row["structure"]} role={row["role"]} cluster={row["cluster"]}\n')
-            for i in range(0, len(sequence), 80):
-                handle.write(f'{sequence[i:i + 80]}\n')
+            handle.writelines(f'{line}\n' for line in wrap(sequence, 80, break_on_hyphens=False))
 
     return {
         'threshold': threshold_str,
