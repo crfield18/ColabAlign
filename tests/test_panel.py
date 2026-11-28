@@ -199,3 +199,53 @@ def test_build_panel_takes_singletons_first_then_cluster_members(tmp_path):
     row = build_panel('0.20', clusters, reps, tm, 0.2, models, tmp_path / 'out2')
     with open(tmp_path / 'out2' / 'threshold_0.20_panel.csv', newline='', encoding='utf-8') as h:
         assert [r['structure'] for r in csv.DictReader(h)] == [a, d, f]
+
+
+def test_low_coverage_fraction_of_one_adds_everything():
+    assert low_coverage_count(10, 1.0, 40) == 40
+    assert low_coverage_count(10, 1.0, 0) == 0
+
+
+def test_low_coverage_fraction_is_clamped_to_0_1():
+    from colabalign.pipeline import _check_low_coverage_fraction
+    assert _check_low_coverage_fraction(0.25) == 0.25
+    assert _check_low_coverage_fraction(1) == 1.0
+    with pytest.warns(UserWarning, match='Using 1 instead'):
+        assert _check_low_coverage_fraction(1.5) == 1.0
+    with pytest.warns(UserWarning, match='Using 0 instead'):
+        assert _check_low_coverage_fraction(-0.1) == 0.0
+    for bad in ('abc', None, float('nan'), True):
+        with pytest.raises(ValueError):
+            _check_low_coverage_fraction(bad)
+
+
+def test_cli_accepts_low_coverage_fraction_up_to_one():
+    from colabalign.cli import script_args
+    assert script_args(['-i', 'x', '-o', 'y', '-l', '1']).low_coverage_fraction == 1.0
+    with pytest.raises(SystemExit):
+        script_args(['-i', 'x', '-o', 'y', '-l', '1.1'])
+
+
+def test_panel_sizes_must_be_whole_numbers():
+    from colabalign.pipeline import _normalise_panel_sizes
+    assert _normalise_panel_sizes(None) == []
+    assert _normalise_panel_sizes(10) == [(10, 10)]
+    assert _normalise_panel_sizes(10.0) == [(10, 10)]          # notebook number field
+    assert _normalise_panel_sizes(np.int64(7)) == [(7, 7)]
+    assert _normalise_panel_sizes('40-60') == [(40, 60)]
+    assert _normalise_panel_sizes((40, 60)) == [(40, 60)]
+    assert _normalise_panel_sizes([5, '8-9', (2, 3)]) == [(5, 5), (8, 9), (2, 3)]
+    for bad in (10.5, True, 0, -3, '4.5', (4.5, 6), (1, 2, 3), float('nan')):
+        with pytest.raises(ValueError):
+            _normalise_panel_sizes(bad)
+
+
+def test_panel_sizes_are_capped_at_the_number_of_structures():
+    from colabalign.pipeline import _cap_panel_sizes
+    assert _cap_panel_sizes([(5, 5), (2, 8)], 10) == [(5, 5), (2, 8)]
+    with pytest.warns(UserWarning, match=r'Panel size 50 exceeds .*\(10\)\. Using 10 instead'):
+        assert _cap_panel_sizes([(50, 50)], 10) == [(10, 10)]
+    with pytest.warns(UserWarning, match='Using 5-10 instead'):
+        assert _cap_panel_sizes([(5, 20)], 10) == [(5, 10)]
+    with pytest.warns(UserWarning):
+        assert _cap_panel_sizes([(10, 10), (12, 15)], 10) == [(10, 10)]   # duplicates dropped

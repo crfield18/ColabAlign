@@ -27,7 +27,7 @@ from Bio import Phylo
 from .common import extract_sequence
 
 DEFAULT_LOW_COVERAGE_FRACTION = 0.0
-MAX_LOW_COVERAGE_FRACTION = 0.5
+MAX_LOW_COVERAGE_FRACTION = 1.0
 
 
 def parse_panel_size(text):
@@ -68,6 +68,8 @@ def low_coverage_count(n_clusters, fraction, n_available):
     half up), limited by the structures not already in the panel.'''
     if fraction <= 0:
         return 0
+    if fraction >= 1:
+        return max(0, n_available)
     wanted = floor(fraction * n_clusters / (1 - fraction) + 0.5)
     return max(0, min(wanted, n_available))
 

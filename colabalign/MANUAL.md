@@ -320,7 +320,7 @@ $K(t)$ is not monotonic. From $t = 0$, it first rises as singletons pair up, the
 - **`-n N`** uses the cut whose panel size is closest to $N$. On a tie, the smaller panel wins.
 - **`-n MIN-MAX`** uses every cut whose panel size lies in the range. If none does, it uses the closest one.
 
-Not every size is possible: one merge in the tree can join several clusters at once, so the result can differ from the number requested. The threshold passed to TreeCluster is the shortest decimal (at least two places) inside the chosen range of $t$, as near its middle as that precision allows. After clustering, the cluster count is checked against the prediction, and a warning is printed if they differ. Every achievable panel size, with its range of $t$, is written to `results/panel_sizes.csv` on every run, so it can be used to pick sizes for a re-run. `-t` and `-n` can be combined; without either, $t = 0.20$.
+Not every size is possible: one merge in the tree can join several clusters at once, so the result can differ from the number requested. The threshold passed to TreeCluster is the shortest decimal (at least two places) inside the chosen range of $t$, as near its middle as that precision allows. After clustering, the cluster count is checked against the prediction, and a warning is printed if they differ. Every achievable panel size, with its range of $t$, is written to `results/panel_sizes.csv` on every run, so it can be used to pick sizes for a re-run. `-t` and `-n` can be combined; without either, $t = 0.20$. Panel sizes must be whole numbers of at least 1; a size larger than the number of structures (counted after chain splitting) is reduced to it, with a warning, before alignment starts.
 
 ---
 
@@ -502,7 +502,7 @@ $$
 a(K) \;=\; \min\!\left(\left\lfloor \frac{f K}{1 - f} + \tfrac12 \right\rfloor,\ n - K\right),
 $$
 
-so that $a / (K + a) \approx f$. With $f = 0.05$, a 57-cluster cut gets 3 additions (panel of 60), and a cut with 9 or fewer clusters gets none. Singletons that are not added are left out of the panel; `results/panels.csv` gives how many there were and how many were added.
+so that $a / (K + a) \approx f$; $f = 1$ adds every remaining structure ($a = n - K$). Values outside 0–1 passed to the Python API are clamped to that range with a warning. With $f = 0.05$, a 57-cluster cut gets 3 additions (panel of 60), and a cut with 9 or fewer clusters gets none. Singletons that are not added are left out of the panel; `results/panels.csv` gives how many there were and how many were added.
 
 For each threshold, the panel is written to `clusters/<t>/threshold_<t>_panel.csv` (one row per member: role, cluster, cluster size, how many structures it is the best match for, and, for additions, its coverage when it was added) and `threshold_<t>_panel.fasta`. `results/panels.csv` summarises every panel: its size, composition, and the mean, 10th percentile and minimum of $c_i$ over all $n$ structures. Panel members are included in these, with $c_i = 1$.
 
@@ -544,7 +544,7 @@ For each threshold, the panel is written to `clusters/<t>/threshold_<t>_panel.cs
 | `-c/--cores` | 2 | Worker processes. Values below 1 are raised to 1; values above `cpu_count()` are capped |
 | `-n/--panel-size` | none | One or more panel sizes, each `N` (closest achievable) or `MIN-MAX` (every achievable size in the range); $t$ is chosen for each (§6.1) |
 | `-t/--threshold` | 0.20 if no `-n` | One or more `max_clade` thresholds $t \in [0.01, 1]$; a cluster's linkage-level TM-score is at least $1 - t$ |
-| `-l/--low-coverage-fraction` | 0 | Share of each panel given to low-coverage additions, from 0 to 0.5 (§9.3) |
+| `-l/--low-coverage-fraction` | 0 | Share of each panel given to low-coverage additions, from 0 to 1 (§9.3) |
 | `--no-superpose` | off | Skip Stage 5: no structure files are written to `clusters/`. The MSAs always read sequences from `models/`, so representatives, alignments and panels are identical |
 | `-m/--mode` | `all` | `all` chains, or only the `first` chain of each input |
 | `-u/--usalign` | `USalign` | Path to the US-align executable |

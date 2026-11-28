@@ -1,5 +1,7 @@
 '''Top-level driver for structure alignment, clustering, and consensus selection.'''
 
+from math import isnan
+from numbers import Integral, Real
 from os import cpu_count
 import shutil
 import warnings
@@ -33,15 +35,72 @@ def _require_executable(path: Path, tool: str, flag):
     return Path(resolved)
 
 
+def _whole_number(value, what='panel size'):
+    '''An integer, or a float with no fractional part (10.0 from a notebook
+    number field), as an int. Anything else is rejected.'''
+    if isinstance(value, bool):
+        raise ValueError(f'Invalid {what} {value!r}: use a whole number (e.g. 50).')
+    if isinstance(value, Integral):
+        return int(value)
+    if isinstance(value, Real) and not isnan(value) and float(value).is_integer():
+        return int(value)
+    raise ValueError(f'Invalid {what} {value!r}: use a whole number (e.g. 50).')
+
+
 def _normalise_panel_sizes(panel_size):
-    '''None, 50, "40-60", (40, 60) or a list of these -> list of (min, max) tuples.'''
+    '''None, 50, "40-60", (40, 60) or a list of these -> list of (min, max) tuples.
+
+    Every size must be a whole number of at least 1.'''
     if panel_size is None:
         return []
-    if isinstance(panel_size, (int, str)) or (
-            isinstance(panel_size, tuple) and all(isinstance(v, int) for v in panel_size)):
+    if isinstance(panel_size, (Real, str)) or (
+            isinstance(panel_size, tuple) and all(isinstance(v, Real) for v in panel_size)):
         panel_size = [panel_size]
-    return [parse_panel_size('-'.join(map(str, size)) if isinstance(size, tuple) else size)
-            for size in panel_size]
+    sizes = []
+    for size in panel_size:
+        if isinstance(size, tuple):
+            if len(size) != 2:
+                raise ValueError(f'Invalid panel size {size!r}: give a (min, max) pair.')
+            size = '-'.join(str(_whole_number(v)) for v in size)
+        elif not isinstance(size, str):
+            size = _whole_number(size)
+        sizes.append(parse_panel_size(size))
+    return sizes
+
+
+def _cap_panel_sizes(panel_sizes, n_models):
+    '''Limit each (min, max) panel size to the number of structures available,
+    warning about any that were reduced. Duplicates left by capping are dropped.'''
+    capped = []
+    for low, high in panel_sizes:
+        new = (min(low, n_models), min(high, n_models))
+        if new != (low, high):
+            def label(pair):
+                return str(pair[0]) if pair[0] == pair[1] else f'{pair[0]}-{pair[1]}'
+            warnings.warn(
+                f'Panel size {label((low, high))} exceeds the number of structures '
+                f'({n_models}). Using {label(new)} instead.'
+            )
+        if new not in capped:
+            capped.append(new)
+    return capped
+
+
+def _check_low_coverage_fraction(value):
+    '''A number, clamped to 0..MAX_LOW_COVERAGE_FRACTION with a warning.'''
+    try:
+        fraction = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f'low_coverage_fraction must be a number, not {value!r}') from None
+    if isnan(fraction) or isinstance(value, bool):
+        raise ValueError(f'low_coverage_fraction must be a number, not {value!r}')
+    clamped = min(max(fraction, 0.0), MAX_LOW_COVERAGE_FRACTION)
+    if clamped != fraction:
+        warnings.warn(
+            f'low_coverage_fraction ({fraction:g}) must be between 0 and '
+            f'{MAX_LOW_COVERAGE_FRACTION:g}. Using {clamped:g} instead.'
+        )
+    return clamped
 
 
 class ColabAlign:
@@ -59,19 +118,19 @@ class ColabAlign:
         output: output directory (created if missing).
         threshold: one clustering threshold or an iterable of them. Defaults to
             0.20 when no panel_size is given.
-        panel_size: desired panel size(s); each an int, a (min, max) tuple or a
-            "MIN-MAX" string. A threshold is chosen for each.
-        low_coverage_fraction: fraction of each panel given to the structures
-            least covered by the cluster representatives.
+        panel_size: desired panel size(s); each a whole number, a (min, max) tuple
+            or a "MIN-MAX" string. A threshold is chosen for each. Sizes larger
+            than the number of structures (after chain splitting) are reduced
+            to it, with a warning.
+        low_coverage_fraction: fraction of each panel, 0 to 1, given to the
+            structures least covered by the cluster representatives. Values
+            outside 0-1 are clamped, with a warning.
         mode: 'all' chains or only the 'first' chain of each input.
         superpose: write cluster members superposed onto their medoid. False
             skips writing structure files; representatives are unchanged.
         '''
         if mode not in ('all', 'first'):
             raise ValueError(f"mode must be 'all' or 'first', not {mode!r}")
-        if not 0 <= low_coverage_fraction <= MAX_LOW_COVERAGE_FRACTION:
-            raise ValueError(
-                f'low_coverage_fraction must be between 0 and {MAX_LOW_COVERAGE_FRACTION}')
         if isinstance(inputs, (str, Path)):
             inputs = [inputs]
         if isinstance(threshold, (int, float)):
@@ -81,7 +140,7 @@ class ColabAlign:
             threshold = [] if panel_size else [DEFAULT_THRESHOLD]
         self.thresholds = [float(t) for t in threshold]
         self.panel_sizes = panel_size
-        self.low_coverage_fraction = float(low_coverage_fraction)
+        self.low_coverage_fraction = _check_low_coverage_fraction(low_coverage_fraction)
         self.superpose = bool(superpose)
         self.requested_by_threshold = {}
         self.expected_clusters = {}
@@ -146,6 +205,9 @@ class ColabAlign:
             print(f'{n_renamed} input file(s) shared a name with another input and were '
                   f'given a _dupN name in ColabAlign. See {duplicates_csv}.')
         shutil.rmtree(self.extract_path, ignore_errors=True)
+        # Chain splitting can change the structure count, so panel sizes are
+        # checked here, before the (slow) pairwise alignment.
+        self.panel_sizes = _cap_panel_sizes(self.panel_sizes, len(self.model_list))
 
     def pairwise_alignment(self):
         '''Run all-vs-all USalign alignments and write the resulting TM-score matrix.'''
