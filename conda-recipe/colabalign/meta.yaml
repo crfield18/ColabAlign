@@ -1,5 +1,5 @@
 {% set name = "colabalign" %}
-{% set version = "1.3.0" %}
+{% set version = "1" %}
 
 package:
   name: {{ name }}
@@ -10,7 +10,7 @@ source:
   sha256: fdbc2de7088c1aa72150fbc9391720437e04b68f2c277e00f0ef57e2b66893ec
 
 build:
-  number: 0
+  number: 1
   noarch: python
   script: {{ PYTHON }} -m pip install . --no-deps --no-build-isolation --no-cache-dir -vvv
   entry_points:

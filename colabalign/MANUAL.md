@@ -1,6 +1,6 @@
 # How ColabAlign works
 
-This document describes what ColabAlign [[1]](#ref-1) does, how each stage of the pipeline is implemented, and why the main design choices were made. It applies to **v1.3.0**.
+This document describes what ColabAlign [[1]](#ref-1) does, how each stage of the pipeline is implemented, and why the main design choices were made. It applies to **v1.3.1**.
 
 ---
 
