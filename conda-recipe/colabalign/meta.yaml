@@ -7,8 +7,7 @@ package:
 
 source:
   url: https://github.com/crfield18/ColabAlign/archive/refs/tags/v{{ version }}.tar.gz
-  # Still the v1.2.3 tarball's hash: replace with the v1.3.0 tarball's once tagged.
-  sha256: bfafda27fb0911564598dd77a4b45199c5e058ffe42bda9df6437ae43e0c444a
+  sha256: fdbc2de7088c1aa72150fbc9391720437e04b68f2c277e00f0ef57e2b66893ec
 
 build:
   number: 0
@@ -20,9 +19,6 @@ build:
     - {{ pin_subpackage(name, max_pin="x") }}
 
 requirements:
-  # Compatible ranges, not the exact reference pins: an exactly pinned noarch
-  # package would only install into the reference environment. Lower bounds are
-  # the tested versions; locks/ holds the exact reproducible environments.
   host:
     - python >=3.12
     - pip
