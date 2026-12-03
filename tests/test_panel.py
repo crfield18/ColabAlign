@@ -249,3 +249,23 @@ def test_panel_sizes_are_capped_at_the_number_of_structures():
         assert _cap_panel_sizes([(5, 20)], 10) == [(5, 10)]
     with pytest.warns(UserWarning):
         assert _cap_panel_sizes([(10, 10), (12, 15)], 10) == [(10, 10)]   # duplicates dropped
+
+
+def test_thresholds_are_validated_and_deduplicated():
+    from colabalign.pipeline import _normalise_thresholds
+    assert _normalise_thresholds(None) == []
+    assert _normalise_thresholds(0.2) == [0.2]
+    assert _normalise_thresholds(np.float32(0.25)) == [pytest.approx(0.25)]
+    assert _normalise_thresholds([0.2, 0.20, '0.3', 0.2000]) == [0.2, 0.3]
+    assert _normalise_thresholds([0, 1]) == [0.0, 1.0]
+    for bad in (-0.1, 1.5, float('nan'), 'abc', [0.2, None]):
+        with pytest.raises(ValueError):
+            _normalise_thresholds(bad)
+
+
+def test_cli_rejects_thresholds_outside_0_1():
+    from colabalign.cli import script_args
+    assert script_args(['-i', 'x', '-o', 'y', '-t', '0', '0.5', '1']).threshold == [0, 0.5, 1]
+    for bad in ('-0.1', '1.01', 'nan', 'x'):
+        with pytest.raises(SystemExit):
+            script_args(['-i', 'x', '-o', 'y', '-t', bad])

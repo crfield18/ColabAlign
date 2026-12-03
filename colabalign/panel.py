@@ -81,13 +81,16 @@ def _clade_diameters(tree_path):
 
     Mirrors TreeCluster.min_clusters_threshold_max_clade, including its order of
     floating-point additions, so threshold comparisons agree with TreeCluster.
+    The traversal uses an explicit stack, so very deep trees are fine.
     '''
     tree = Phylo.read(str(tree_path), 'newick')
     leaf_dist, max_pair, internal = {}, {}, []
-    for node in tree.find_clades(order='postorder'):
-        if node.is_terminal():
+    n_leaves = 0
+    for node in _postorder(tree.root):
+        if not node.clades:
             leaf_dist[node] = 0.0
             max_pair[node] = 0.0
+            n_leaves += 1
             continue
         best = second = -inf
         for child in node.clades:
@@ -98,9 +101,21 @@ def _clade_diameters(tree_path):
                 second = dist
         leaf_dist[node] = best
         max_pair[node] = max([max_pair[c] for c in node.clades] + [best + second])
-        leaves = sum(1 for c in node.clades if c.is_terminal())
+        leaves = sum(1 for c in node.clades if not c.clades)
         internal.append((max_pair[node], leaves, len(node.clades) - leaves))
-    return len(tree.get_terminals()), internal
+    return n_leaves, internal
+
+
+def _postorder(root):
+    '''Clades children-first, without recursion (Biopython's traversal recurses).'''
+    stack = [(root, False)]
+    while stack:
+        node, children_done = stack.pop()
+        if children_done:
+            yield node
+            continue
+        stack.append((node, True))
+        stack.extend((child, False) for child in reversed(node.clades))
 
 
 @dataclass

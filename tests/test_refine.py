@@ -147,7 +147,7 @@ def test_gotoh_path_matches_python_traceback():
 
 
 def test_compiles_without_cache_when_no_cache_folder_is_writable(monkeypatch):
-    from colabalign import consensus
+    from colabalign import jit
     calls = []
 
     def fake_njit(**options):
@@ -156,6 +156,6 @@ def test_compiles_without_cache_when_no_cache_folder_is_writable(monkeypatch):
             raise RuntimeError('cannot cache function: no locator available')
         return lambda function: function
 
-    monkeypatch.setattr(consensus, '_numba_njit', fake_njit)
-    assert consensus.njit(len) is len
+    monkeypatch.setattr(jit, '_numba_njit', fake_njit)
+    assert jit.njit(len) is len
     assert calls == [{'cache': True, 'nogil': True}, {'nogil': True}]

@@ -17,8 +17,8 @@ from .common import content_hash
 
 
 # Bump when cached result semantics change, not just their storage layout.
-# v2 uses the shorter full chain for d0; unversioned caches used aligned pairs.
-CACHE_SCHEMA_VERSION = 2
+# Cache files with any other version prefix are ignored (never deleted).
+CACHE_SCHEMA_VERSION = 3
 
 
 def file_hash(path) -> str:

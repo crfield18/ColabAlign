@@ -64,6 +64,25 @@ def _normalise_panel_sizes(panel_size):
     return sizes
 
 
+def _normalise_thresholds(threshold):
+    '''None, one number or an iterable of numbers -> list of floats in [0, 1],
+    without repeats (0.2 and 0.20 are the same threshold).'''
+    if threshold is None:
+        return []
+    if isinstance(threshold, (Real, str)):
+        threshold = [threshold]
+    values = {}
+    for value in threshold:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f'Invalid threshold {value!r}: use a number.') from None
+        if not 0 <= number <= 1:   # also rejects NaN
+            raise ValueError(f'Invalid threshold {value!r}: it must be between 0 and 1.')
+        values.setdefault(format_threshold(number), number)
+    return list(values.values())
+
+
 def _cap_panel_sizes(panel_sizes, n_models):
     '''Limit each (min, max) panel size to the number of structures available,
     warning about any that were reduced. Duplicates left by capping are dropped.'''
@@ -126,12 +145,10 @@ class ColabAlign:
             raise ValueError(f"mode must be 'all' or 'first', not {mode!r}")
         if isinstance(inputs, (str, Path)):
             inputs = [inputs]
-        if isinstance(threshold, (int, float)):
-            threshold = [threshold]
         panel_size = _normalise_panel_sizes(panel_size)
         if threshold is None:
             threshold = [] if panel_size else [DEFAULT_THRESHOLD]
-        self.thresholds = [float(t) for t in threshold]
+        self.thresholds = _normalise_thresholds(threshold)
         self.panel_sizes = panel_size
         self.low_coverage_fraction = _check_low_coverage_fraction(low_coverage_fraction)
         self.superpose = bool(superpose)
@@ -149,14 +166,6 @@ class ColabAlign:
         ):
             Path.mkdir(output_subdir, exist_ok=True, parents=True)
 
-        # Temporary home for the contents of any uploaded .zip/.tar archives;
-        # removed once structure preparation has finished with them.
-        self.extract_path = self.home_path.joinpath('.extracted_inputs')
-        self.model_list, self.duplicate_rows = collect_input_models(
-            [Path(p) for p in inputs], self.extract_path)
-        if not self.model_list:
-            raise SystemExit('No .pdb, .cif, .zip or .tar(.gz) input files found.')
-
         self.cores = int(cores)
         if self.cores <= 0:
             warnings.warn(
@@ -164,19 +173,33 @@ class ColabAlign:
                 'Core count set to default (1).'
             )
             self.cores = 1
-        if self.cores > cpu_count():
+        available_cores = cpu_count() or 1
+        if self.cores > available_cores:
             warnings.warn(
                 f'User-defined core count ({self.cores}) exceeds available cores '
-                f'({cpu_count()}). Using maximum available cores instead.'
+                f'({available_cores}). Using maximum available cores instead.'
             )
-            self.cores = cpu_count()
+            self.cores = available_cores
 
+        # Checked before any archive is extracted, so a missing tool leaves nothing behind.
         self.usalign_path = _require_executable(Path(usalign), 'USalign', '-u/--usalign')
-        if any(m.suffix.lower() == '.cif' for m in self.model_list):
-            self.beem_path = _require_executable(Path(beem), 'BeEM', '-b/--beem')
-        else:
-            self.beem_path = Path(beem)  # only needed for .cif inputs
         _require_executable(Path('TreeCluster.py'), 'TreeCluster.py', None)
+
+        # Temporary home for the contents of any uploaded .zip/.tar archives;
+        # removed once structure preparation has finished with them.
+        self.extract_path = self.home_path.joinpath('.extracted_inputs')
+        self.model_list, self.duplicate_rows = collect_input_models(
+            [Path(p) for p in inputs], self.extract_path)
+        try:
+            if not self.model_list:
+                raise SystemExit('No .pdb, .cif, .zip or .tar(.gz) input files found.')
+            if any(m.suffix.lower() == '.cif' for m in self.model_list):
+                self.beem_path = _require_executable(Path(beem), 'BeEM', '-b/--beem')
+            else:
+                self.beem_path = Path(beem)  # only needed for .cif inputs
+        except SystemExit:
+            shutil.rmtree(self.extract_path, ignore_errors=True)
+            raise
         self.mode = mode
 
         self.tmmatrix = None
@@ -198,6 +221,10 @@ class ColabAlign:
             print(f'{n_renamed} input file(s) shared a name with another input and were '
                   f'given a _dupN name in ColabAlign. See {duplicates_csv}.')
         shutil.rmtree(self.extract_path, ignore_errors=True)
+        if len(self.model_list) < 2:
+            raise SystemExit(
+                f'ColabAlign needs at least two protein chains to compare, but '
+                f'{len(self.model_list)} could be aligned. See the messages above.')
         # Chain splitting can change the structure count, so panel sizes are
         # checked here, before the (slow) pairwise alignment.
         self.panel_sizes = _cap_panel_sizes(self.panel_sizes, len(self.model_list))

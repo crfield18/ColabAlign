@@ -336,3 +336,84 @@ def test_rerun_ignores_stray_files_in_cluster_folders(tmp_path, usalign, treeclu
             names = {line[1:].strip() for line in afasta.read_text().splitlines()
                      if line.startswith('>')}
             assert names == set(group['SequenceName']), (threshold, cluster)
+
+
+def test_end_to_end_awkward_names_and_repeated_thresholds(tmp_path, usalign, treecluster):  # pylint: disable=unused-argument
+    '''Blank chain IDs, spaces, commas, brackets and apostrophes in names, a
+    multi-model file, and the same threshold written twice.'''
+    import csv
+    from colabalign.pipeline import main
+    from conftest import make_structure_set
+
+    src = make_structure_set(tmp_path / 'src', per_family=2)
+    indir = tmp_path / 'in'
+    indir.mkdir()
+    names = ['hh0 (1).pdb', 'bab,0.pdb', "5'-end.pdb", 'blank.pdb', 'nmr.pdb', 'hhh1.pdb']
+    for path, name in zip(src, names):
+        text = path.read_text()
+        if name == 'blank.pdb':
+            text = '\n'.join(l[:21] + ' ' + l[22:] if l.startswith('ATOM') else l
+                             for l in text.splitlines()) + '\n'
+        if name == 'nmr.pdb':
+            body = ''.join(l + '\n' for l in text.splitlines() if l.startswith('ATOM'))
+            text = f'MODEL        1\n{body}ENDMDL\nMODEL        2\n{body}ENDMDL\nEND\n'
+        (indir / name).write_text(text)
+
+    out = tmp_path / 'out'
+    main(['-i', str(indir), '-o', str(out), '-c', '2', '-t', '0.5', '0.50', '0.3',
+          '-l', '0.5', '-u', usalign])
+    results = out / 'results'
+    tm = pd.read_csv(results / 'us-align_score_matrix.csv', index_col=0)
+    assert sorted(tm.index) == sorted(['hh0 (1)A', 'bab,0A', '5_-endA', 'blank_', 'nmrA', 'hhh1A'])
+    assert not tm.isna().any().any()
+    assert sorted(p.name for p in (results / 'clusters').glob('*.tsv')) == ['0.30.tsv', '0.50.tsv']
+    for threshold in ('0.30', '0.50'):
+        tsv = pd.read_csv(results / 'clusters' / f'{threshold}.tsv', sep='\t')
+        assert sorted(tsv['SequenceName']) == sorted(tm.index)
+        with open(results / 'clusters' / threshold / f'threshold_{threshold}_panel.csv',
+                  newline='', encoding='utf-8') as f:
+            assert {r['structure'] for r in csv.DictReader(f)} <= set(tm.index)
+
+
+def test_one_structure_is_not_enough(tmp_path, usalign, treecluster):  # pylint: disable=unused-argument
+    from colabalign.pipeline import main
+    from conftest import make_structure_set
+
+    make_structure_set(tmp_path / 'in', per_family=1)
+    for path in list((tmp_path / 'in').glob('*.pdb'))[1:]:
+        path.unlink()
+    with pytest.raises(SystemExit, match='at least two protein chains'):
+        main(['-i', str(tmp_path / 'in'), '-o', str(tmp_path / 'out'), '-u', usalign])
+
+
+def test_first_mode_keeps_multi_character_cif_chains(tmp_path, usalign, treecluster, beem):  # pylint: disable=unused-argument
+    from Bio.PDB import MMCIFIO, PDBParser
+    from colabalign.structure_prep import collect_input_models, prepare_models_with_chains
+    from conftest import make_structure_set
+
+    src = make_structure_set(tmp_path / 'src', per_family=1)
+    structure = PDBParser(QUIET=True).get_structure('x', src[0])
+    for chain in structure[0]:
+        chain.id = 'AB'     # two-character chain IDs exist only in mmCIF
+    io = MMCIFIO()
+    io.set_structure(structure)
+    (tmp_path / 'in').mkdir()
+    io.save(str(tmp_path / 'in' / 'long.cif'))
+    models, _ = collect_input_models([tmp_path / 'in'], tmp_path / 'extract')
+    (tmp_path / 'models').mkdir()
+    final, chains = prepare_models_with_chains(models, tmp_path / 'models', beem, 'first', 1)
+    assert [p.name for p in final] == ['longAB.pdb'] and chains == {'long.cif': ['longAB']}
+
+
+def test_a_failed_cluster_alignment_does_not_stop_the_others(structures, usalign, tmp_path, capsys):
+    from colabalign.consensus import ClusterConsensus
+    tm, store, _ = _run(structures, usalign, tmp_path / 'c')
+    names = [p.stem for p in structures]
+    models = {p.stem: p for p in structures}
+    models[names[3]] = tmp_path / 'missing.pdb'          # cluster 2 cannot be read
+    clusters = {'0.20': {1: names[:3], 2: names[3:6], -1: names[6:]}}
+    reps = ClusterConsensus(pair_store=store, tmmatrix=tm, threads=2,
+                            models_by_name=models).get_representatives_all_thresholds(
+                                tmp_path / 'results', clusters)
+    assert set(reps['0.20']) == {1}
+    assert 'could not build the alignment for 0.20 cluster 2' in capsys.readouterr().out

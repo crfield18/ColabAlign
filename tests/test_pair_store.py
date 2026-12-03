@@ -76,7 +76,7 @@ def test_corrupt_cache_entry_is_treated_as_missing(store):
     assert store.load_canonical('long', 'mid') is None
 
 
-@pytest.mark.parametrize("prefix", ["", "v1_"])
+@pytest.mark.parametrize("prefix", ["", "v1_", "v2_"])
 def test_old_weight_cache_namespaces_are_ignored_without_deletion(store, prefix):
     store.cache_dir.mkdir(parents=True)
     legacy = store.cache_dir / f'{prefix}hlong_hshort.pkl'

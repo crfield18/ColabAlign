@@ -1,6 +1,7 @@
 '''Prepare input structures (chain splitting, .cif conversion, filtering) for alignment.'''
 
 import csv
+import os
 import shutil
 import subprocess
 import tarfile
@@ -12,7 +13,9 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from Bio.PDB import PDBParser, PDBIO
 from tqdm.auto import tqdm as tqdm_auto
 
-from .common import chunks, content_hash, file_contains_protein, process_context
+from .common import (
+    AA_CODES, MIN_USALIGN_RESIDUES, content_hash, process_context, usalign_residue_names,
+)
 
 
 STRUCTURE_SUFFIXES = ('.pdb', '.cif')
@@ -139,12 +142,17 @@ def _iter_candidates(input_paths, extract_dir: Path):
                 add(user_input, archives)
             elif _is_structure_file(user_input):
                 add(user_input, loose)
+            else:
+                print(f'Warning: skipping input {user_input}: not a .pdb/.cif file '
+                      f'or a .zip/.tar archive.')
         elif user_input.is_dir():
             for f in sorted(user_input.iterdir()):
                 if _is_archive(f) and not f.name.startswith('._'):
                     add(f, archives)
                 elif _is_structure_file(f):
                     add(f, loose)
+        else:
+            print(f'Warning: input {user_input} does not exist and was skipped.')
 
     for path in loose:
         yield path, path.name, str(path.resolve()), False
@@ -166,20 +174,23 @@ def collect_input_models(input_paths, extract_dir: Path):
     file with a given stem keeps its name; later ones get a working copy
     named <stem>_dup1, <stem>_dup2, ... Original files are never renamed:
     clashing loose files are copied into extract_dir, and clashing archive
-    members are renamed in their extracted (temporary) copy.
+    members are renamed in their extracted (temporary) copy. Apostrophes,
+    tabs and line breaks in a stem are replaced with '_' the same way, since
+    they do not survive the Newick tree and the cluster tables.
 
     Returns (model_list, duplicate_rows). duplicate_rows has one dict per
     file in every clashing group (including the one that kept its name),
     keyed by DUPLICATES_CSV_COLUMNS.
     '''
     taken = set()     # lower-case stems in use
-    groups = {}       # lower-case original stem -> [row, ...]
+    groups = {}       # lower-case stem (after replacing unsafe characters) -> [row, ...]
     model_list = []
     renamed_dir = None
 
     for path, orig_name, orig_path, is_copy in _iter_candidates(input_paths, extract_dir):
         stem = Path(orig_name).stem
-        new_stem = _claim_unique_stem(stem, taken)
+        safe_stem = _safe_stem(stem)
+        new_stem = _claim_unique_stem(safe_stem, taken)
         if new_stem != stem:
             new_name = f'{new_stem}{path.suffix}'
             if is_copy:
@@ -188,10 +199,12 @@ def collect_input_models(input_paths, extract_dir: Path):
                 if renamed_dir is None:
                     renamed_dir = _unique_target(extract_dir, '_renamed_inputs')
                 path = Path(shutil.copy2(path, renamed_dir.joinpath(new_name)))
-            print(f'Duplicate name: {orig_path} will be aligned as {new_name}.')
+            reason = 'Duplicate name' if new_stem != safe_stem else (
+                'Name with an apostrophe, tab or line break')
+            print(f'{reason}: {orig_path} will be aligned as {new_name}.')
 
         model_list.append(path)
-        groups.setdefault(stem.lower(), []).append({
+        groups.setdefault(safe_stem.lower(), []).append({
             'input_file_name': orig_name,
             'input_file_path': orig_path,
             'name_in_colabalign': path.name,
@@ -205,6 +218,13 @@ def collect_input_models(input_paths, extract_dir: Path):
             _mark_identical(rows)
             duplicate_rows.extend(rows)
     return sorted(model_list), duplicate_rows
+
+
+def _safe_stem(stem: str) -> str:
+    '''Replace characters that do not survive the Newick tree (apostrophes:
+    TreeCluster drops them from quoted labels) or the tab-separated cluster
+    files (tabs, line breaks) with '_'.'''
+    return ''.join('_' if c == "'" or (c.isspace() and c != ' ') else c for c in stem)
 
 
 def _claim_unique_stem(stem: str, taken) -> str:
@@ -246,184 +266,169 @@ def _run_beem(beem_path: Path, cif_file: Path, work_dir: Path):
     return result.stdout, result.stderr
 
 
-def _safe_copy_destination(dst: Path, src: Path) -> Path:
-    '''
-    Return a non-clobbering destination path if a file with the same name
-    already exists with different contents (sha256). An existing file with
-    identical contents is assumed to be a re-run of the same input and left
-    alone.
-    '''
-    if not dst.exists():
-        return dst
-    src_hash = content_hash(src)
-    if content_hash(dst) == src_hash:
-        return dst  # treat as already-copied, no action needed
-
-    stem, suffix, parent = dst.stem, dst.suffix, dst.parent
-    counter = 1
-    while True:
-        candidate = parent.joinpath(f'{stem}_dup{counter}{suffix}')
-        if not candidate.exists() or content_hash(candidate) == src_hash:
-            return candidate
-        counter += 1
+# Private per-input working folders under models/ (removed when preparation ends).
+_WORK_PREFIX = '.colabalign_prep_'
 
 
-def _safe_move(src: Path, dst: Path) -> Path:
-    '''Move src to dst, redirecting to a non-clobbering path if dst already exists.
-    Returns the path the file ended up at.'''
-    dst = _safe_copy_destination(dst, src)
-    if dst != src:
-        shutil.move(str(src), str(dst))
-    return dst
+def _chain_label(chain_id: str) -> str:
+    '''A chain ID as it appears in chain file names and labels: upper case, with
+    a blank (or any character that is not a letter or digit) written as '_',
+    which is also how US-align names a blank chain.'''
+    chain_id = chain_id.upper()
+    return chain_id if chain_id.isalnum() else '_'
 
 
-def split_chains_to_pdb(models_path: Path, model: Path):
-    '''Split a native PDB file into one file per chain using biopython.
-    Returns the names of the chain files written (or already in place).'''
-    written = []
-    parser = PDBParser(QUIET=True)
+def split_chains_to_pdb(work_dir: Path, model: Path):
+    '''Split a native PDB file into one file per chain of its first model,
+    using Biopython. Only the first model is used, as US-align itself reads
+    only the first model of a file.
+
+    Returns [(written path, wanted chain file name), ...] in chain order. The
+    files get unique temporary names in work_dir; two chains can want the
+    same name (e.g. chains a and A), which the caller resolves.'''
+    structure = PDBParser(QUIET=True).get_structure(model.stem, model)
+    first_model = next(iter(structure), None)
+    if first_model is None:
+        return []
     io = PDBIO()
-    structure = parser.get_structure(model.stem, model)
-    for chain in structure.get_chains():
-        chain_id = chain.get_id().upper()
-        out_name = f'{structure.get_id()}{chain_id}.pdb'
+    written = []
+    for index, chain in enumerate(first_model):
+        path = work_dir.joinpath(f'{index}.pdb')
         io.set_structure(chain)
-
-        # write to a temp path first so we can size-check before deciding
-        # whether this collides with an existing file of the same name
-        tmp_path = models_path.joinpath(f'.tmp_{out_name}')
-        io.save(tmp_path.as_posix())
-
-        final_path = _safe_copy_destination(models_path.joinpath(out_name), tmp_path)
-        if final_path.exists():
-            tmp_path.unlink()  # identical file already in place
-        else:
-            tmp_path.rename(final_path)
-        written.append(final_path.name)
+        io.save(path.as_posix())
+        written.append((path, f'{model.stem}{_chain_label(chain.get_id())}.pdb'))
     return written
+
+
+def _chain_problem(path: Path):
+    '''Why a chain file cannot be aligned, or None if it can.'''
+    if path.stat().st_size == 0:
+        return 'empty file'
+    residues = usalign_residue_names(path)
+    if not any(name in AA_CODES for name in residues):
+        return 'no amino-acid residues'
+    if len(residues) < MIN_USALIGN_RESIDUES:
+        return (f'only {len(residues)} residue(s); US-align needs at least '
+                f'{MIN_USALIGN_RESIDUES}')
+    return None
 
 
 def _prepare_one_model(beem_path: Path, models_path: Path, model: Path):
     '''
-    Convert/copy a single input model into single-chain PDB file(s) under
-    models_path. Runs inside a worker process.
-    Never raises - returns (model, error_or_None, [chain file names]) so
-    that one bad input can't take down the rest of its chunk.
+    Convert or split one input into single-chain PDB files, written to a new
+    private folder under models_path. Runs inside a worker process.
+
+    Never raises: returns (error_or_None, [(path, wanted name, problem), ...])
+    in chain order, where problem is None for chains that can be aligned.
     '''
-    outputs = []
+    work_dir = Path(tempfile.mkdtemp(prefix=_WORK_PREFIX, dir=models_path))
     try:
         if model.suffix.lower() == '.cif':
-            # Private working dir per call: BeEM writes into its cwd, and
-            # parallel workers must not see (or move) each other's outputs.
-            with tempfile.TemporaryDirectory(dir=models_path) as work_dir:
-                work_dir = Path(work_dir)
-                stdout, stderr = _run_beem(beem_path, model, work_dir)
-                beem_models = [item for item in stdout.decode(errors='ignore').split('\n') if item]
-                if not beem_models:
-                    return model, f'BeEM produced no output (stderr: {stderr.decode(errors="ignore")})', []
-                for m in beem_models:
-                    dst = _safe_move(work_dir.joinpath(m), models_path.joinpath(Path(m).name))
-                    outputs.append(dst.name)
+            # BeEM writes into its working directory, so each call gets its own.
+            stdout, stderr = _run_beem(beem_path, model, work_dir)
+            names = [item.strip() for item in stdout.decode(errors='ignore').split('\n')
+                     if item.strip()]
+            produced = [(work_dir.joinpath(name), Path(name).name) for name in names
+                        if name.lower().endswith('.pdb') and work_dir.joinpath(name).is_file()]
+            if not produced:
+                return f'BeEM produced no output (stderr: {stderr.decode(errors="ignore")})', []
         else:
-            outputs = split_chains_to_pdb(models_path, model)
+            produced = split_chains_to_pdb(work_dir, model)
+        return None, [(path, name, _chain_problem(path)) for path, name in produced]
     except Exception as e:  # pylint: disable=broad-exception-caught
         # any failure (subprocess, parsing, etc.) is reported as a failed
-        # model rather than crashing the whole chunk
-        return model, f'{type(e).__name__}: {e}', outputs
-    return model, None, outputs
+        # model rather than crashing the whole run
+        return f'{type(e).__name__}: {e}', []
 
 
-def _prepare_job(beem_path: Path, models_path: Path, models_chunk):
-    '''Prepare every model in a chunk, sequentially, within one worker process.'''
-    return [_prepare_one_model(beem_path, models_path, model) for model in models_chunk]
+def _claim_file_name(name: str, claimed) -> str:
+    '''name, or name with _dup1, _dup2, ... before the suffix (case-insensitively
+    unused in this run, so it is also safe on case-insensitive file systems).'''
+    stem, suffix = Path(name).stem, Path(name).suffix
+    candidate, counter = name, 1
+    while candidate.lower() in claimed:
+        candidate = f'{stem}_dup{counter}{suffix}'
+        counter += 1
+    claimed.add(candidate.lower())
+    return candidate
 
 
-def _copy_and_convert_models(model_list, models_path: Path, beem_path: Path, cores: int):
-    '''
-    Get the full list of input models up front, split it into per-core
-    chunks, and run BeEM conversion / chain splitting for each chunk in
-    a separate worker process.
-    Returns {input model path: [chain file names it produced]}.
-    '''
-    chunk_count = min(int(cores), len(model_list)) or 1
-    jobs = chunks(model_list, chunk_count)
 
+def _convert_models(model_list, models_path: Path, beem_path: Path, cores: int):
+    '''Run BeEM conversion / chain splitting for every input in a worker pool,
+    one task per input. Returns [(error, chains)] in model_list order.'''
+    results = [None] * len(model_list)
     total_bar = tqdm_auto(total=len(model_list), desc='Preparing structures',
-                           unit=' structure', dynamic_ncols=True, leave=True)
-
-    failed = []
-    outputs_by_model = {}
-    with ProcessPoolExecutor(max_workers=cores, mp_context=process_context()) as executor:
-        futures = [executor.submit(_prepare_job, beem_path, models_path, job) for job in jobs]
-
+                          unit=' structure', dynamic_ncols=True, leave=True)
+    with ProcessPoolExecutor(max_workers=max(1, min(int(cores), len(model_list))),
+                             mp_context=process_context()) as executor:
+        futures = {executor.submit(_prepare_one_model, beem_path, models_path, model): index
+                   for index, model in enumerate(model_list)}
         for future in as_completed(futures):
+            index = futures[future]
             try:
-                results = future.result()
+                results[index] = future.result()
             except Exception as e:  # pylint: disable=broad-exception-caught
-                # one lost chunk shouldn't abort collection of the rest
-                print(f'Chunk-level error (entire chunk lost): {e}')
-                continue
-
-            for model, error, outputs in results:
-                total_bar.update(1)
-                outputs_by_model[model] = outputs
-                if error is not None:
-                    failed.append((model.stem, error))
-
+                # e.g. a crashed worker: lose this input only
+                results[index] = (f'worker failed: {type(e).__name__}: {e}', [])
+            total_bar.update(1)
     total_bar.close()
-
-    if failed:
-        print(f'\n{len(failed)} input structure(s) failed during preparation and were skipped:')
-        for stem, err in failed:
-            print(f'  {stem}: {err}')
-    return outputs_by_model
+    return results
 
 
 def prepare_models_with_chains(model_list, models_path: Path, beem_path: Path, mode: str,
                                cores: int = 1):
     '''
     Copy/convert input structures into single-chain PDB files under models_path.
-    Returns (the final, filtered list of PDB files to align,
+
+    Chains that US-align cannot align (no amino-acid residues, or fewer than
+    three residues) are skipped. With mode='first', only the first remaining
+    chain of each input (in file order) is kept. Chain files are named
+    <input stem><chain>.pdb; if two chains want the same name in one run, the
+    later one (in input order, then chain order) gets a _dupN name, so names
+    do not depend on which worker finishes first. A file of the same name left
+    in models_path by an earlier run is overwritten; other files there are
+    never read.
+
+    Returns (the final list of PDB files to align, sorted by name,
     {input file name: [aligned chain labels]}), where a label is the chain file
     stem used in the score matrix, tree and clusters (e.g. ranked_0_dup1A).
     Inputs with no surviving chains map to [].
     '''
     print('Copying pdb files and converting .cif files to .pdb.')
-    original_stems = {m.stem for m in model_list}
+    models_path = Path(models_path)
+    # Working folders left by an interrupted run.
+    for leftover in models_path.glob(f'{_WORK_PREFIX}*'):
+        shutil.rmtree(leftover, ignore_errors=True)
 
-    outputs_by_model = _copy_and_convert_models(model_list, models_path, beem_path, cores)
+    results = _convert_models(model_list, models_path, beem_path, cores)
 
-    # Drop empty or non-protein files - US-align does not handle them properly.
-    for structure_file in models_path.glob('*.pdb'):
-        if not structure_file.is_file() or structure_file.stat().st_size == 0:
-            print(f'Removing empty file: {structure_file}')
-            structure_file.unlink()
-            continue
+    claimed, final_model_list, chains_by_input, failed = set(), [], {}, []
+    for model, (error, chains) in zip(model_list, results):
+        if error is not None:
+            failed.append((model.name, error))
+        for path, name, problem in chains:
+            if problem is not None:
+                print(f'Skipping {name} (from {model.name}): {problem}.')
+        usable = [(path, name) for path, name, problem in chains if problem is None]
+        if mode == 'first':
+            usable = usable[:1]
+        labels = []
+        for path, name in usable:
+            destination = models_path.joinpath(_claim_file_name(name, claimed))
+            os.replace(path, destination)
+            final_model_list.append(destination)
+            labels.append(destination.stem)
+        chains_by_input[model.name] = sorted(labels)
 
-        if not file_contains_protein(structure_file):
-            print(f'Removing non-protein file: {structure_file}')
-            structure_file.unlink()
+    for work_dir in models_path.glob(f'{_WORK_PREFIX}*'):
+        shutil.rmtree(work_dir, ignore_errors=True)
 
-    final_model_list = sorted(models_path.glob('*.pdb'))
-
-    if mode == 'first':
-        seen_inputs = set()
-        first_chains = []
-        for model in final_model_list:
-            input_stem = model.stem[:-1]
-            if input_stem in original_stems and input_stem not in seen_inputs:
-                seen_inputs.add(input_stem)
-                first_chains.append(model)
-            else:
-                model.unlink()
-        final_model_list = first_chains
-
-    kept = {m.name for m in final_model_list}
-    chains_by_input = {
-        model.name: sorted(Path(n).stem for n in outputs_by_model.get(model, []) if n in kept)
-        for model in model_list
-    }
-    return final_model_list, chains_by_input
+    if failed:
+        print(f'\n{len(failed)} input structure(s) failed during preparation and were skipped:')
+        for name, err in failed:
+            print(f'  {name}: {err}')
+    return sorted(final_model_list), chains_by_input
 
 
 def expand_duplicate_rows(rows, chains_by_input):
