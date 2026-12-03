@@ -47,10 +47,13 @@ IN_FLIGHT_PER_CORE = 2
 Tile = namedtuple('Tile', 'a_start a_stop b_start b_stop n_pairs cost max_len')
 
 
-DO_PATTERN = re.compile(
-    r'^\s*CA\s+\w{3}\s+\S+\s+\d+\s+CA\s+\w{3}\s+\S+\s+\d+\s+([\d.]+)\s*$'
-)
+# -do prints one line per aligned pair between these two header lines and a
+# closing '#####...' line: columns 13-27 of each residue's PDB line (atom,
+# altloc, residue name, chain, number, insertion code), a tab, the same for
+# the other residue, a tab, then the distance.
+DO_TABLE_HEADER = '#Aligned atom 1'
 VALID_ALN_CHARS = set('ABCDEFGHIKLMNPQRSTVWYXZUO-')
+ALIGNMENT_LEGEND = '(":" denotes'
 
 
 def reverse_transformation_matrix(transform_mx_forward: np.ndarray) -> np.ndarray:
@@ -75,7 +78,7 @@ def _extract_rotation_matrix(lines):
 
     data_rows, row_idx = [], start + 2
     while len(data_rows) < 3 and row_idx < len(lines):
-        parts = [p for p in lines[row_idx].split(' ') if p]
+        parts = lines[row_idx].split()
         if len(parts) >= 5:
             data_rows.append(parts[1:5])
         row_idx += 1
@@ -109,12 +112,40 @@ def _parse_structure_lengths(text):
 
 
 def _find_alignment_block(lines):
-    '''Locate the (seq_a, match_line, seq_b) block within USalign stdout.'''
+    '''Locate the (seq_a, match_line, seq_b) block within USalign stdout: the
+    three lines after the ':'/'.' legend, or failing that the first line made
+    only of residue letters and gaps.'''
+    for i, line in enumerate(lines):
+        if line.startswith(ALIGNMENT_LEGEND):
+            return i + 1
     for i, line in enumerate(lines):
         stripped = line.strip()
         if stripped and set(stripped) <= VALID_ALN_CHARS and len(stripped) > 3:
             return i
     return None
+
+
+def _parse_do_distances(lines):
+    '''Distances of the aligned residue pairs, in alignment order, from the
+    -do table. Only the last tab-separated field is read, so residue numbers
+    of any width, negative numbers, insertion codes, alternate-location
+    flags and blank chain IDs are all fine. Returns [] if the table is
+    missing or malformed (the caller then falls back to match symbols).'''
+    distances, inside = [], False
+    for line in lines:
+        if not inside:
+            inside = line.startswith(DO_TABLE_HEADER)
+            continue
+        if line.startswith('#'):
+            return distances
+        fields = line.split('\t')
+        if len(fields) != 3:
+            return []
+        try:
+            distances.append(float(fields[2]))
+        except ValueError:
+            return []
+    return distances
 
 
 def _build_residue_pairs(seq_a, match_line, seq_b):
@@ -172,7 +203,7 @@ def parse_usalign_stdout(stdout: bytes) -> dict:
         raise ValueError(f'Could not locate alignment block in USalign output:\n{text[:500]}')
 
     seq_a, match_line, seq_b = lines[aln_start], lines[aln_start + 1], lines[aln_start + 2]
-    do_distances = [float(m.group(1)) for l in lines if (m := DO_PATTERN.match(l))]
+    do_distances = _parse_do_distances(lines[aln_start + 3:])
 
     pairs_a, pairs_b, weights = _build_residue_pairs(seq_a, match_line, seq_b)
     weights = _weight_by_distance(weights, do_distances, weight_length)

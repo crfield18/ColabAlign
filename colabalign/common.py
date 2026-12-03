@@ -1,26 +1,20 @@
 '''Shared constants and PDB parsing utilities, used by both structure_prep.py
 and consensus.py so they can't silently drift apart from each other.'''
 
+import hashlib
 import multiprocessing
 import sys
 
-AA_STANDARD = {
-    'ALA', 'ARG', 'ASN', 'ASP', 'CYS', 'GLN', 'GLU', 'GLY', 'HIS', 'ILE',
-    'LEU', 'LYS', 'MET', 'PHE', 'PRO', 'SER', 'THR', 'TRP', 'TYR', 'VAL',
-}
+from Bio.Data.PDBData import protein_letters_3to1, protein_letters_3to1_extended
 
+AA_STANDARD = set(protein_letters_3to1)
+
+# selenomethionine (MSE) is compatible with US-align using the flag: -het 2
 AA_MODIFIED_USALIGN_COMPATIBLE = {'MSE'}
 
 AA_CODES = AA_STANDARD | AA_MODIFIED_USALIGN_COMPATIBLE
 
-# selenomethionine (MSE) is compatible with US-align using the flag: -het 2
-THREE_TO_ONE = {
-    'ALA': 'A', 'ARG': 'R', 'ASN': 'N', 'ASP': 'D', 'CYS': 'C',
-    'GLN': 'Q', 'GLU': 'E', 'GLY': 'G', 'HIS': 'H', 'ILE': 'I',
-    'LEU': 'L', 'LYS': 'K', 'MET': 'M', 'PHE': 'F', 'PRO': 'P',
-    'SER': 'S', 'THR': 'T', 'TRP': 'W', 'TYR': 'Y', 'VAL': 'V',
-    'MSE': 'M',
-}
+THREE_TO_ONE = {code: protein_letters_3to1_extended[code] for code in AA_CODES}
 
 def process_context():
     '''Multiprocessing context for every ColabAlign worker pool.
@@ -33,53 +27,82 @@ def process_context():
     return multiprocessing.get_context('spawn' if sys.platform == 'darwin' else 'forkserver')
 
 
-def chunks(lst, n):
-    '''Yield n roughly-equal chunks from the list, for distributing work
-    across a fixed number of worker processes.'''
-    avg = len(lst) / n
-    last = 0
-    while last < len(lst):
-        yield lst[int(last):int(last + avg)]
-        last += avg
+def content_hash(path) -> str:
+    '''Full sha256 hex digest of a file's contents.'''
+    with open(path, 'rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def select_medoid(tmmatrix, member_names):
+    '''The member with the highest mean TM-score to the rest of the cluster.'''
+    sub_matrix = tmmatrix.loc[list(member_names), list(member_names)]
+    return sub_matrix.mean(axis=0).idxmax()
+
+
+# US-align cannot align a chain with fewer residues than this.
+MIN_USALIGN_RESIDUES = 3
+
+# Residue names US-align recognises in PDB files (basic_fun.h, get_PDB_lines):
+# their atom names are re-justified before the C-alpha (or C3') test.
+_USALIGN_KNOWN_RESIDUES = AA_STANDARD | {
+    'MSE', 'ASX', 'GLX', 'SEC', 'PYL', '  A', ' DA', '  C', ' DC', '  G', ' DG',
+    '  U', 'PSU', '  I', ' DI', '  T',
+}
+
+
+def usalign_residue_names(pdb_path):
+    '''Residue names, one per residue, that US-align reads from a PDB file.
+
+    Mirrors US-align's PDB reader as ColabAlign runs it (-het 2 and the default
+    -ter 2 and -atom auto): ATOM records plus HETATM MSE, from lines of at
+    least 54 characters; one atom per residue (C-alpha, or C3' for nucleotides);
+    the first alternate location of each residue; the first chain only; and
+    nothing after the first END/ENDMDL record. Residue positions in US-align's
+    alignments are indices into this list, so everything that maps them back
+    onto sequences must read residues exactly this way.'''
+    names, chain, altloc_of = [], None, {}
+    with open(pdb_path, 'r', encoding='utf-8', errors='replace') as handle:
+        for line in handle:
+            line = line.rstrip('\n')
+            if names and line.startswith('END'):
+                break
+            if len(line) < 54 or not (line.startswith('ATOM  ') or (
+                    line.startswith('HETATM') and line[17:20] == 'MSE')):
+                continue
+            resname, atom = line[17:20], line[12:16]
+            nucleotide = line[17] == ' ' and line[18] in 'D '
+            if resname in _USALIGN_KNOWN_RESIDUES:
+                # US-align re-justifies these atom names (and reads C3* as C3')
+                atom = atom.strip()
+                if len(atom) >= 2 and atom.endswith('*'):
+                    atom = atom[:-1] + "'"
+                wanted = "C3'" if nucleotide else 'CA'
+            else:
+                wanted = " C3'" if nucleotide else ' CA '
+            if atom != wanted:
+                continue
+            residue = line[21:27]     # chain, residue number and insertion code
+            if altloc_of.setdefault(residue, line[16]) != line[16]:
+                continue
+            if chain is None:
+                chain = line[21]
+            elif line[21] != chain:
+                break
+            names.append(resname.strip())
+    return names
 
 
 def file_contains_protein(pdb_path):
-    '''Check both ATOM and HETATM lines, since USalign-alignable modified
-    residues like MSE are conventionally recorded as HETATM.'''
-    with open(pdb_path, 'r', encoding='utf-8') as f:
-        for line in f:
-            if line.startswith(('ATOM', 'HETATM')) and line[17:20].strip() in AA_CODES:
-                return True
-    return False
+    '''True if US-align reads at least one amino-acid residue from the file
+    (MSE included: it is conventionally recorded as HETATM).'''
+    return any(name in AA_CODES for name in usalign_residue_names(pdb_path))
 
 
 def extract_sequence(pdb_path):
-    '''Extract the one-letter sequence of the first chain, one letter per residue
-    USalign would read (ATOM C-alphas plus MSE).'''
-    seq, seen_chain, seen_resnum = [], None, set()
-    with open(pdb_path, 'r', encoding='utf8') as f:
-        for line in f:
-            if not line.startswith(('ATOM', 'HETATM')):
-                continue
-            if line[12:16].strip() != 'CA':
-                continue
-            resname = line[17:20].strip()
-            # A HETATM "CA" is usually a calcium ion, not a C-alpha. Only keep
-            # HETATM residues USalign also aligns (-het 2, i.e. MSE), so that
-            # residue indices here match USalign's.
-            if line.startswith('HETATM') and resname not in AA_CODES:
-                continue
-            chain_id = line[21].strip()
-            resnum = line[22:27].strip()
-            if seen_chain is None:
-                seen_chain = chain_id
-            if chain_id != seen_chain:
-                break
-            if resnum in seen_resnum:
-                continue
-            seen_resnum.add(resnum)
-            seq.append(THREE_TO_ONE.get(resname, 'X'))
-    return ''.join(seq)
+    '''The one-letter sequence of the residues US-align reads (see
+    usalign_residue_names), with X for anything that is not a standard amino
+    acid or MSE.'''
+    return ''.join(THREE_TO_ONE.get(name, 'X') for name in usalign_residue_names(pdb_path))
 
 
 def count_residues(pdb_path):

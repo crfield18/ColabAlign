@@ -1,6 +1,6 @@
 # How ColabAlign works
 
-This document describes what ColabAlign [[1]](#ref-1) does, how each stage of the pipeline is implemented, and why the main design choices were made. It applies to **v1.3.0**.
+This document describes what ColabAlign [[1]](#ref-1) does, how each stage of the pipeline is implemented, and why the main design choices were made. It applies to **v1.3.1**.
 
 ---
 
@@ -47,10 +47,10 @@ All stages that can run in parallel are spread across CPU cores with `ProcessPoo
 
 ```mermaid
 flowchart TD
-    A["Inputs<br/>.pdb / .cif / dirs / .zip / .tar.*"] --> B["Stage 1: Prepare<br/>dedupe names, BeEM cif→pdb,<br/>split chains, drop non-protein"]
+    A["Inputs<br/>.pdb / .cif / dirs / .zip / .tar.*"] --> B["Stage 1: Prepare<br/>dedupe names, BeEM cif→pdb,<br/>split chains, drop chains US-align cannot align"]
     B --> C["Stage 2: All-vs-all US-align<br/>length-balanced tiles, on-disk PairStore"]
     C --> D["TM-score matrix T<br/>(symmetrised by max)"]
-    D --> E["Stage 3: D = 1 − T<br/>average-linkage dendrogram (Biopython)"]
+    D --> E["Stage 3: D = 1 − T<br/>WPGMA dendrogram (Biopython's upgma, compiled)"]
     E --> P["Panel-size sweep<br/>every achievable cluster count;<br/>t chosen for each -n size"]
     P --> F["Stage 4: TreeCluster max_clade<br/>one run per threshold t"]
     F --> G["Stage 5: Superpose members<br/>onto cluster medoid"]
@@ -71,7 +71,8 @@ The code is organised as follows:
 | `dendrogram.py` | Tree construction, TreeCluster calls, medoid superposition |
 | `consensus.py` | Per-cluster MSA, refinement, consensus and representative selection |
 | `panel.py` | Panel-size sweep, threshold choice, low-coverage additions and panel files |
-| `common.py` | Shared residue tables, PDB sequence extraction, multiprocessing context |
+| `common.py` | Shared residue tables, residue reading that matches US-align's, multiprocessing context |
+| `jit.py` | Numba compilation (with on-disk caching) for the compiled kernels |
 
 ---
 
@@ -86,6 +87,7 @@ Inputs to `-i` can be individual `.pdb`/`.cif` files, directories of them, or ar
 - **Order:** loose files are taken first, in the order given to `-i` (with directory contents sorted alphabetically). Archive contents come after.
 - **Safe extraction:** only `.pdb`/`.cif` members are extracted. macOS metadata (`__MACOSX/`, `._*`) and hidden files are skipped. Tar extraction uses the `data` filter, which rejects absolute paths, `..` escapes and links.
 - **Same file given twice:** if the same file is reached by two routes (e.g. `-i dir dir/a.pdb`), it is included only once.
+- **Missing or unsupported inputs:** a path given to `-i` that does not exist, or a file that is neither a structure nor a supported archive, is reported and skipped. Directory contents are not searched recursively.
 
 ### 3.2 Unique names
 
@@ -95,29 +97,40 @@ Each structure's file stem becomes its label in the score matrix, tree and clust
 - Later files with the same stem are aligned as `<stem>_dup1`, `<stem>_dup2`, and so on.
 - Original files are never renamed. ColabAlign works on renamed copies, which are deleted once preparation finishes.
 - Every clashing group is recorded in `results/duplicates.csv`, with one row per aligned chain. Each row includes a SHA-256 hash and an `identical_to` column that flags byte-identical inputs.
+- Apostrophes, tabs and line breaks in a name are replaced with `_` in the same way (the original file is not renamed), because they do not survive the Newick tree and the tab-separated cluster files. A replaced name that then clashes with another input is handled as a duplicate. Other characters, including spaces, commas and brackets, are kept: the tree quotes such names.
 
 ### 3.3 Conversion and chain splitting
 
-Each input is converted into one PDB file per chain, named `<stem><chain>.pdb`.
+Each input is converted into one PDB file per chain, named `<stem><chain>.pdb`. That file stem (e.g. `ranked_0A`) is the structure's label everywhere downstream.
 
-- **`.cif` files** are converted with **BeEM** [[5]](#ref-5) (`-outfmt=2`). Each call runs in a private temporary directory, because BeEM writes into its working directory and parallel workers must not see each other's output.
-- **`.pdb` files** are split by chain with Biopython's [[6]](#ref-6) `PDBParser`/`PDBIO`.
-- **Name collisions between chain files** are resolved by content hash. A file with identical contents is treated as a re-run and left in place. A file with different contents is written under a `_dupN` name.
+- **`.cif` files** are converted with **BeEM** [[5]](#ref-5) (`-outfmt=2`), which keeps the mmCIF chain ID, including multi-character IDs, in the file name. Each call runs in a private temporary directory, because BeEM writes into its working directory and parallel workers must not see each other's output.
+- **`.pdb` files** are split by chain with Biopython's [[6]](#ref-6) `PDBParser`/`PDBIO`. Only the first model of a multi-model file (e.g. an NMR ensemble) is used, because US-align reads only the first model. (BeEM writes every model into each chain file; US-align again reads only the first.) Chain IDs are upper-cased, and a blank chain ID, or any character that is not a letter or digit, is written as `_`, which is also how US-align names a blank chain.
+- **Name collisions between chain files** (e.g. chains `a` and `A` in one file) are resolved within the run: the later chain, in input order and then chain order, gets a `_dupN` name. The names therefore do not depend on which worker finishes first. A file of the same name left in `models/` by an earlier run into the same output folder is overwritten; any other file there is never read.
 
-Inputs are divided into one chunk per core and processed in a worker pool. If one input fails, it is reported and skipped; the rest of its chunk carries on.
+Each input is a separate task in a worker pool, so the progress bar advances per structure and slow inputs do not hold up others. If one input fails, it is reported and skipped.
 
 ### 3.4 Filtering
 
-The following chain files are removed before alignment, because US-align does not handle them properly:
+The following chains are skipped, with a message, because US-align cannot align them:
 
 - empty files;
-- files with no residue from the 20 standard amino acids or selenomethionine (`MSE`). Both `ATOM` and `HETATM` records are checked, because `MSE` is conventionally written as `HETATM`.
+- chains in which US-align reads no residue from the 20 standard amino acids or selenomethionine (`MSE`), counted as in §3.5. Ligand-only chains, waters and nucleic acids are skipped this way;
+- chains of fewer than three residues: US-align refuses them.
 
-With `-m first`, only the first chain of each input is kept.
+With `-m first`, only the first remaining chain of each input, in file order, is kept.
 
 ### 3.5 Sequence extraction
 
-Wherever a sequence is needed later, it is read directly from the coordinates. One residue is taken per unique residue number in the first chain, using C$\alpha$ atoms only. `HETATM` C$\alpha$ records are kept only for `MSE`, because a `HETATM` "CA" is usually a calcium ion. This makes the residue indices match exactly what US-align reads with `-het 2`, which matters for Stage 6.
+Wherever a sequence or a residue count is needed later, it is read from the coordinates with the same rules as US-align's PDB reader [[4]](#ref-4), as ColabAlign runs it (`-het 2`, default `-ter` and `-atom`). This is a re-implementation of that part of US-align, so that residue $k$ in a US-align alignment is exactly residue $k$ of the sequence, which Stage 6 relies on:
+
+- records: `ATOM`, plus `HETATM` only for `MSE`. A `HETATM` "CA" is usually a calcium ion, and amino acids recorded as `HETATM` (e.g. a free ligand) are not read either;
+- lines shorter than 54 characters are ignored;
+- one atom per residue: the C$\alpha$ (the C3′ for nucleotides). For residue names US-align recognises, atom names are compared after re-justification, so a left-justified `CA` still counts;
+- for each residue (chain, number and insertion code), only the first alternate location found is read;
+- reading stops at a change of chain, and at the first `END` or `ENDMDL` record once residues have been read, so only the first model is used;
+- a residue number that appears again later in the chain is read again, as US-align does.
+
+Each residue becomes its one-letter code, or `X` for anything other than the standard amino acids and `MSE` (read as `M`).
 
 ---
 
@@ -222,13 +235,15 @@ Each US-align output is parsed into:
 - the 3×4 superposition matrix $[\,\mathbf{t}\,|\,\mathbf{R}\,]$ and its inverse;
 - the aligned residue-index pairs, each with a distance-based weight (see Stage 6).
 
+The pairs come from the three alignment lines that follow US-align's `":" denotes ...` legend. The distances come from the `-do` table, one line per aligned pair in alignment order; only the last, tab-separated column (the distance) is read, so residue numbers of any width, negative numbers, insertion codes, alternate-location flags and blank chain IDs do not affect it.
+
 Workers send only the TM-scores back to the parent process. The full result for each pair is written to disk as a pickle in `results/usalign_cache/`, named
 
 ```
-v2_<sha256(file A)[:16]>_<sha256(file B)[:16]>.pkl
+v3_<sha256(file A)[:16]>_<sha256(file B)[:16]>.pkl
 ```
 
-Writes are atomic (write to a temporary file, then rename). Because the cache key is built from file contents, re-running on the same structures reuses earlier alignments. The `v2_` prefix marks the current weighting scheme: caches written by older versions are ignored (not deleted) and recomputed.
+Writes are atomic (write to a temporary file, then rename). Because the cache key is built from file contents, re-running on the same structures reuses earlier alignments, even if they were renamed or given in a different order. The `v3_` prefix is the cache format: files with any other prefix are ignored (not deleted), and those pairs are recomputed.
 
 ### 4.6 Failures
 
@@ -252,7 +267,7 @@ Structurally similar pairs therefore have short distances and dissimilar pairs l
 
 ### 5.2 Tree construction
 
-The tree is built with `Bio.Phylo.TreeConstruction.DistanceTreeConstructor.upgma`, an agglomerative method that works as follows:
+The tree is built by ColabAlign's re-implementation of Biopython's [[6]](#ref-6) `Bio.Phylo.TreeConstruction.DistanceTreeConstructor.upgma`. It follows Biopython's algorithm step for step (the same scan order, tie-breaking, distance updates and floating-point operations for branch lengths) and writes the Newick text exactly as `Bio.Phylo.write` does, so the tree file is identical to Biopython's. The difference is speed and robustness: the merge loop is compiled with Numba [[23]](#ref-23), and the tree is assembled and written without recursion, so very deep (ladder-like) trees from thousands of structures are fine. The method is agglomerative and works as follows:
 
 1. Find the pair of clusters $(C_i, C_j)$ with the smallest distance $\delta = D(C_i, C_j)$. Ties go to the pair scanned last.
 2. Join them under a new internal node at height $h = \delta/2$. Each child's branch length is $\delta/2$ minus that child's own height, so the tree is **ultrametric** (every leaf is the same distance from the root).
@@ -264,7 +279,7 @@ $$
 D(C_i \cup C_j,\ C_k) \;=\; \frac{|C_i|\,D(C_i, C_k) + |C_j|\,D(C_j, C_k)}{|C_i| + |C_j|}
 $$
 
-However, Biopython [[6]](#ref-6) 1.88's `upgma` uses the **unweighted mean of the two sides**:
+However, Biopython's [[6]](#ref-6) `upgma` (as of Biopython 1.88), and therefore ColabAlign, uses the **unweighted mean of the two sides**:
 
 $$
 D(C_i \cup C_j,\ C_k) \;=\; \tfrac{1}{2}\big[\,D(C_i, C_k) + D(C_j, C_k)\,\big]
@@ -272,7 +287,7 @@ $$
 
 This is the WPGMA (McQuitty) update [[11]](#ref-11). The two give the same result whenever $|C_i| = |C_j|$; otherwise WPGMA gives more weight to the smaller cluster. In both cases the tree is ultrametric, branch lengths are non-negative, and each merge height is an average of the pairwise distances across the two merged groups.
 
-The tree is written to `results/colabalign.tree` in Newick format.
+The tree is written to `results/colabalign.tree` in Newick format; names containing spaces, commas, brackets or other Newick punctuation are quoted. A hash of the names and rounded distances is stored next to it in `colabalign.tree.sha256`: if a later run into the same folder has the same structures and scores, the existing tree is reused.
 
 ### 5.3 Why a distance-based, ultrametric method
 
@@ -288,7 +303,7 @@ The reasons for this choice are:
 
 **Module:** `dendrogram.py` (`tree_clustering`)
 
-`TreeCluster.py` [[14]](#ref-14) is run once for each threshold $t$ (`-t`, default `0.20`), using its default method, **`max_clade`**. This method splits the leaves into the fewest clusters such that each cluster is a clade and
+`TreeCluster.py` [[14]](#ref-14) is run once for each threshold $t$ (`-t`, from 0 to 1, default `0.20`), using its default method, **`max_clade`**. Thresholds are named by their shortest decimal form with at least two places (`0.2` → `0.20`), and thresholds with the same name (e.g. `-t 0.2 0.20`) are run once. This method splits the leaves into the fewest clusters such that each cluster is a clade and
 
 $$
 \max_{u,v \,\in\, C}\ d_\text{tree}(u, v) \;\le\; t
@@ -306,7 +321,7 @@ TreeCluster labels any leaf that ends up in a cluster of size one with **`-1`**,
 
 ### 6.1 Choosing $t$ from a panel size
 
-With `-n/--panel-size`, ColabAlign chooses $t$ itself. Each internal node $v$ of the tree has a diameter $\Delta_v$, the largest leaf-to-leaf distance within its clade, computed exactly as TreeCluster computes it from the written Newick file. Diameters never decrease towards the root. When $t$ reaches $\Delta_v$, the children of $v$ merge into one cluster: its leaf children stop being singletons, and its internal children, each already a cluster, become one. So at threshold $t$, with $L_v$ and $I_v$ the numbers of leaf and internal children of $v$, the number of clusters with two or more members and the number of singletons are
+With `-n/--panel-size`, ColabAlign chooses $t$ itself. Each internal node $v$ of the tree has a diameter $\Delta_v$, the largest leaf-to-leaf distance within its clade. ColabAlign computes it by re-implementing TreeCluster's [[14]](#ref-14) `max_clade` diameter calculation on the written Newick file, with the same order of floating-point additions, so its predictions agree with TreeCluster's own comparisons. Diameters never decrease towards the root. When $t$ reaches $\Delta_v$, the children of $v$ merge into one cluster: its leaf children stop being singletons, and its internal children, each already a cluster, become one. So at threshold $t$, with $L_v$ and $I_v$ the numbers of leaf and internal children of $v$, the number of clusters with two or more members and the number of singletons are
 
 $$
 K(t) \;=\; \sum_{v:\ \Delta_v \le t} \big(1 - I_v\big), \qquad
@@ -320,7 +335,7 @@ $K(t)$ is not monotonic. From $t = 0$, it first rises as singletons pair up, the
 - **`-n N`** uses the cut whose panel size is closest to $N$. On a tie, the smaller panel wins.
 - **`-n MIN-MAX`** uses every cut whose panel size lies in the range. If none does, it uses the closest one.
 
-Not every size is possible: one merge in the tree can join several clusters at once, so the result can differ from the number requested. The threshold passed to TreeCluster is the shortest decimal (at least two places) inside the chosen range of $t$, as near its middle as that precision allows. After clustering, the cluster count is checked against the prediction, and a warning is printed if they differ. Every achievable panel size, with its range of $t$, is written to `results/panel_sizes.csv` on every run, so it can be used to pick sizes for a re-run. `-t` and `-n` can be combined; without either, $t = 0.20$.
+Not every size is possible: one merge in the tree can join several clusters at once, so the result can differ from the number requested. The threshold passed to TreeCluster is the shortest decimal (at least two places) inside the chosen range of $t$, as near its middle as that precision allows. After clustering, the cluster count is checked against the prediction, and a warning is printed if they differ. Every achievable panel size, with its range of $t$, is written to `results/panel_sizes.csv` on every run, so it can be used to pick sizes for a re-run. `-t` and `-n` can be combined; without either, $t = 0.20$. Panel sizes must be whole numbers of at least 1; a size larger than the number of structures (counted after chain splitting) is reduced to it, with a warning, before alignment starts.
 
 ---
 
@@ -336,7 +351,7 @@ $$
 
 (The sum includes $T_{ii} = 1$, which adds the same amount to every member and so does not change the result.) Using the mean avoids choosing an atypical member that happens to have a single very close neighbour.
 
-Every other member is then placed in the medoid's frame using the superposition matrix that US-align already computed for that pair (retrieved from the PairStore). Each atom, including every alternate conformation, is transformed as
+Every other member is then placed in the medoid's frame using the superposition matrix that US-align already computed for that pair (retrieved from the PairStore). Each atom of every `ATOM` and `HETATM` record, including every alternate conformation, is transformed as
 
 $$
 \mathbf{x}' \;=\; \mathbf{R}\,\mathbf{x} + \mathbf{t}
@@ -348,7 +363,7 @@ $$
 \mathbf{R}^{-1} = \mathbf{R}^{\mathsf T}, \qquad \mathbf{t}^{-1} = -\mathbf{R}^{\mathsf T}\mathbf{t}
 $$
 
-The superposed PDB files are written to `results/clusters/<t>/<cluster>/`. With `--no-superpose` this stage is skipped. A cluster that appears unchanged at several thresholds is superposed once, and its files are copied to the other thresholds. Singletons (cluster `-1`) have no medoid, so they are copied to `results/clusters/<t>/-1/` unchanged.
+Only the three coordinate columns of each record are rewritten (as `%8.3f`, the PDB format); every other record and column is kept exactly as in the prepared model. A member whose transform is missing, or whose new coordinates would not fit the PDB columns, is reported and left out of the folder. The superposed PDB files are written to `results/clusters/<t>/<cluster>/`. With `--no-superpose` this stage is skipped. A cluster that appears unchanged at several thresholds is superposed once, and its files are copied to the other thresholds. Singletons (cluster `-1`) have no medoid, so they are copied to `results/clusters/<t>/-1/` unchanged.
 
 ---
 
@@ -356,9 +371,9 @@ The superposed PDB files are written to `results/clusters/<t>/<cluster>/`. With 
 
 **Module:** `consensus.py` (`build_cluster_alignment`)
 
-Each cluster (except `-1`) is aligned as a separate job, and all clusters from all thresholds share one worker pool. A job loads only its own slice of $\mathbf{T}$ and only the PairStore entries for pairs within the cluster. Sequences are read from the members' prepared models in `models/`, named explicitly, so files left in `results/clusters/` by an earlier run into the same output folder are never picked up.
+Each cluster (except `-1`) is aligned as a separate job, and all clusters from all thresholds share one worker pool. A job loads only its own slice of $\mathbf{T}$ and only the PairStore entries for pairs within the cluster. If a job fails, a warning names the cluster, the other clusters carry on, and the panel uses that cluster's medoid (§9.3). Sequences are read from the members' prepared models in `models/`, named explicitly, so files left in `results/clusters/` by an earlier run into the same output folder are never picked up.
 
-The method is a **progressive, library-based profile alignment**. Instead of scoring columns with an amino-acid substitution matrix, it scores them by how strongly **US-align superposed those residues onto each other**. The resulting MSA therefore reflects structural correspondence rather than sequence similarity.
+The method is a **progressive, library-based profile alignment**, in the style of T-Coffee [[24]](#ref-24): a library of residue pairs from all pairwise alignments scores the profile alignments. Here the library comes from the US-align structural alignments, and it is used as it is, without T-Coffee's library extension. Instead of scoring columns with an amino-acid substitution matrix, the method therefore scores them by how strongly **US-align superposed those residues onto each other**, and the resulting MSA reflects structural correspondence rather than sequence similarity.
 
 ### 8.1 Residue-pair library
 
@@ -410,7 +425,7 @@ so gaps at the ends are penalised the same as internal gaps. Traceback starts fr
 
 ### 8.5 Iterative refinement
 
-Progressive alignment cannot undo an early mistake, so for clusters of three or more structures the root profile is refined. The quantity being improved is the **sum-of-pairs library score**: the total weight of every library residue pair that ends up in the same column of the MSA $\mathcal{A}$.
+Progressive alignment cannot undo an early mistake, so for clusters of three or more structures the root profile is refined by leave-one-out re-alignment, the strategy introduced by Barton and Sternberg [[25]](#ref-25). The quantity being improved is the **sum-of-pairs library score**: the total weight of every library residue pair that ends up in the same column of the MSA $\mathcal{A}$.
 
 $$
 \Phi(\mathcal{A}) \;=\; \sum_{a < b}\ \sum_{(r,s,w) \,\in\, \mathcal{L}_{ab}} w \cdot \mathbb{1}\!\left[\,r \text{ and } s \text{ share a column of } \mathcal{A}\,\right]
@@ -434,7 +449,7 @@ The final MSA is written as `threshold_<t>_cluster_<c>.afasta`.
 
 ### 9.1 MView-style consensus
 
-The consensus follows the residue groups used by MView [[17]](#ref-17).
+The consensus uses the residue groups and symbols of MView's [[17]](#ref-17) default protein consensus (its `P1` group map). It is ColabAlign's own implementation, and it differs from MView in how a group is chosen: MView picks the *smallest* group that reaches the threshold and, by default, counts gapped sequences in the denominator, whereas ColabAlign tests the groups in the fixed order below and counts only non-gap residues (§13).
 
 For each MSA column $k$, let $G_k$ be the multiset of non-gap residues in that column, and set the consensus threshold to $\tau = 0.6$. The consensus symbol $c_k$ is chosen as follows:
 
@@ -502,7 +517,7 @@ $$
 a(K) \;=\; \min\!\left(\left\lfloor \frac{f K}{1 - f} + \tfrac12 \right\rfloor,\ n - K\right),
 $$
 
-so that $a / (K + a) \approx f$. With $f = 0.05$, a 57-cluster cut gets 3 additions (panel of 60), and a cut with 9 or fewer clusters gets none. Singletons that are not added are left out of the panel; `results/panels.csv` gives how many there were and how many were added.
+so that $a / (K + a) \approx f$; $f = 1$ adds every remaining structure ($a = n - K$). Values outside 0–1 passed to the Python API are clamped to that range with a warning. With $f = 0.05$, a 57-cluster cut gets 3 additions (panel of 60), and a cut with 9 or fewer clusters gets none. Singletons that are not added are left out of the panel; `results/panels.csv` gives how many there were and how many were added.
 
 For each threshold, the panel is written to `clusters/<t>/threshold_<t>_panel.csv` (one row per member: role, cluster, cluster size, how many structures it is the best match for, and, for additions, its coverage when it was added) and `threshold_<t>_panel.fasta`. `results/panels.csv` summarises every panel: its size, composition, and the mean, 10th percentile and minimum of $c_i$ over all $n$ structures. Panel members are included in these, with $c_i = 1$.
 
@@ -517,9 +532,10 @@ For each threshold, the panel is written to `clusters/<t>/threshold_<t>_panel.cs
     ├── duplicates.csv              name-clash report (header only if none)
     ├── us-align_score_matrix.csv   symmetric TM-score matrix T (NaN = failed pair)
     ├── colabalign.tree             Newick dendrogram
+    ├── colabalign.tree.sha256      what the tree was built from (for reuse)
     ├── panel_sizes.csv             every achievable panel size and its thresholds
     ├── panels.csv                  one row per panel: size, composition, coverage
-    ├── usalign_cache/              v2_*.pkl per-pair results (reusable between runs)
+    ├── usalign_cache/              v3_*.pkl per-pair results (reusable between runs)
     └── clusters/
         ├── <t>.tsv                 TreeCluster assignments (-1 = singleton)
         └── <t>/
@@ -533,6 +549,8 @@ For each threshold, the panel is written to `clusters/<t>/threshold_<t>_panel.cs
                 └── threshold_<t>_cluster_<c>_consensus.afasta
 ```
 
+Running again into the same output folder reuses the cache and, when nothing has changed, the tree. Files are overwritten when they have the same name, but files from the earlier run that this run does not write (for example chain files of inputs that were removed, or folders of clusters that no longer exist) are not deleted. They are never read, but for a folder with only this run's results, start from an empty output folder (copying `results/usalign_cache/` into it keeps the alignments).
+
 ---
 
 ## 11. Parameters and defaults
@@ -543,10 +561,10 @@ For each threshold, the panel is written to `clusters/<t>/threshold_<t>_panel.cs
 | `-o/--output` | (required) | Output directory (created if missing) |
 | `-c/--cores` | 2 | Worker processes. Values below 1 are raised to 1; values above `cpu_count()` are capped |
 | `-n/--panel-size` | none | One or more panel sizes, each `N` (closest achievable) or `MIN-MAX` (every achievable size in the range); $t$ is chosen for each (§6.1) |
-| `-t/--threshold` | 0.20 if no `-n` | One or more `max_clade` thresholds $t \in [0.01, 1]$; a cluster's linkage-level TM-score is at least $1 - t$ |
-| `-l/--low-coverage-fraction` | 0 | Share of each panel given to low-coverage additions, from 0 to 0.5 (§9.3) |
+| `-t/--threshold` | 0.20 if no `-n` | One or more `max_clade` thresholds $t \in [0, 1]$; a cluster's linkage-level TM-score is at least $1 - t$. Repeats (`0.2 0.20`) are run once |
+| `-l/--low-coverage-fraction` | 0 | Share of each panel given to low-coverage additions, from 0 to 1 (§9.3) |
 | `--no-superpose` | off | Skip Stage 5: no structure files are written to `clusters/`. The MSAs always read sequences from `models/`, so representatives, alignments and panels are identical |
-| `-m/--mode` | `all` | `all` chains, or only the `first` chain of each input |
+| `-m/--mode` | `all` | `all` chains, or only the `first` chain of each input (first in file order, after skipping chains that cannot be aligned) |
 | `-u/--usalign` | `USalign` | Path to the US-align executable |
 | `-b/--beem` | `BeEM` | Path to BeEM (only needed for `.cif` inputs) |
 
@@ -556,6 +574,7 @@ These internal constants are not exposed as options:
 
 | Constant | Value | Where |
 |---|---|---|
+| Minimum chain length | 3 residues (US-align's limit) | Structure preparation |
 | Per-pair overhead $\kappa$ | 1000 residue$^2$ | Tile cost model |
 | Tiles per core | 8 | Batching |
 | Target pairs per tile | 500 | Batching |
@@ -572,10 +591,11 @@ These internal constants are not exposed as options:
 | Stage | Cost |
 |---|---|
 | Pairwise alignment | $\binom{n}{2}$ US-align runs; total work $\approx \sum_{i<j}\big(\alpha L_i L_j + \beta\big)$, divided over $p$ cores |
-| Dendrogram | Biopython's implementation rescans the matrix at every merge, giving $\mathcal{O}(n^3)$ time and $\mathcal{O}(n^2)$ memory |
+| Dendrogram | Biopython's algorithm rescans the matrix at every merge, giving $\mathcal{O}(n^3)$ time and $\mathcal{O}(n^2)$ memory; compiled, this takes about 2 s for 2,000 structures and 20 s for 4,000 on one core |
+| Superposition | One pass over each member's file; only coordinate columns are rewritten |
 | MSA (per cluster $C$) | $\lvert C\rvert - 1$ progressive merges, plus up to $3\lvert C\rvert$ refinement merges, each $\mathcal{O}(nm)$ plus library look-ups |
 
-MSA refinement compares only the library pairs that involve the re-aligned structure: the remaining profile's columns are unchanged by the re-alignment, so every other pair keeps its score. This gives the same decisions as re-scoring the whole profile, at $\mathcal{O}(|C|)$ instead of $\mathcal{O}(|C|^2)$ pair look-ups per candidate. The Gotoh table fill and traceback are compiled with Numba [[23]](#ref-23). Numba caches the compiled code, so only the first run after installation pays the compile time (under a second).
+MSA refinement compares only the library pairs that involve the re-aligned structure: the remaining profile's columns are unchanged by the re-alignment, so every other pair keeps its score. This gives the same decisions as re-scoring the whole profile, at $\mathcal{O}(|C|)$ instead of $\mathcal{O}(|C|^2)$ pair look-ups per candidate. The column look-up tables of each candidate (which residue of each structure sits in which column) are derived from the current profile's tables by renumbering columns, rather than rebuilt from every column. The Gotoh table fill and traceback, and the dendrogram's merge loop, are compiled with Numba [[23]](#ref-23). Numba caches the compiled code, so only the first run after installation pays the compile time (about a second); where no cache folder is writable, each process compiles its own copy.
 
 In practice the pairwise alignment stage dominates. Its quadratic growth becomes the main bottleneck once inputs go well beyond about 1,000 structures. Generating structures beforehand is a further, larger upstream cost: for example, predicting 1,000 CBM structures with AlphaFold2 [[18]](#ref-18) took about 10 days on 2× V100 GPUs.
 
@@ -590,12 +610,15 @@ Two possible future directions:
 
 These are properties of the current implementation that affect how the results should be read.
 
-- **The tree uses WPGMA, not size-weighted UPGMA.** As described in §5.2, Biopython's `upgma` averages the two merged sides equally. The per-cluster guide tree (§8.2) *does* use size-weighted UPGMA.
+- **The tree uses WPGMA, not size-weighted UPGMA.** As described in §5.2, the tree follows Biopython's `upgma`, which averages the two merged sides equally. The per-cluster guide tree (§8.2) *does* use size-weighted UPGMA.
 - **Missing pairs are treated as unrelated.** A failed alignment is set to $T = 0$ ($D = 1$). This can separate structures that would otherwise cluster together, so check the warning list after each run.
+- **Short chains can score highly against long ones.** $T_{ij}$ is the higher of the two TM-scores (§4.2), which is normally the one normalised by the shorter chain. A fragment or small domain that superposes well onto part of a larger protein can therefore have a high $T_{ij}$ with it and join its cluster.
+- **Only the first model of a multi-model file is aligned** (§3.3, §3.5).
 - **Singletons are not in the representatives file.** Cluster `-1` is skipped in Stages 6 and 7, so `threshold_<t>_cluster_representatives.fasta` lists only clusters with two or more members. Singletons are listed in `clusters/<t>.tsv` (and copied to `clusters/<t>/-1/` unless `--no-superpose` is given). They enter the panel only as low-coverage additions, ahead of any cluster members (§9.3).
 - **Clusters shared between thresholds are aligned once.** When several thresholds give a cluster with the same members, as nearby thresholds in a `-n MIN-MAX` sweep usually do, its MSA is built once and the files are copied under each threshold's names.
 - **The consensus ignores how many sequences have a gap.** In §9.1, $\tau$ is measured over non-gap residues only. In a column where a single sequence has an insertion, that residue is 100 % of $G_k$ and becomes the consensus symbol, so the sequence with the insertion gains +1 there and every gapped sequence loses 1. Representative selection can therefore favour sequences with unique insertions.
 - **Thresholds are linkage averages.** §6 explains why some individual pairs within a cluster can fall below $1 - t$.
+- **At least two chains are needed.** If fewer than two chains remain after preparation, the run stops with a message before alignment.
 
 ---
 
@@ -624,3 +647,5 @@ These are properties of the current implementation that affect how the results s
 21. <a id="ref-21"></a>[10.1371/journal.pone.0082138](https://doi.org/10.1371/journal.pone.0082138)
 22. <a id="ref-22"></a>[10.1093/nargab/lqae150](https://doi.org/10.1093/nargab/lqae150)
 23. <a id="ref-23"></a>[10.1145/2833157.2833162](https://doi.org/10.1145/2833157.2833162)
+24. <a id="ref-24"></a>[10.1006/jmbi.2000.4042](https://doi.org/10.1006/jmbi.2000.4042)
+25. <a id="ref-25"></a>[10.1016/0022-2836(87)90316-0](https://doi.org/10.1016/0022-2836%2887%2990316-0)

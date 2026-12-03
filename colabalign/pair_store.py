@@ -8,25 +8,22 @@ dicts (file hash and canonical rank per structure), so it is cheap to
 send to worker processes.
 '''
 
-import hashlib
 import os
 import pickle
 from itertools import combinations
 from pathlib import Path
 
+from .common import content_hash
+
 
 # Bump when cached result semantics change, not just their storage layout.
-# v2 uses the shorter full chain for d0; unversioned caches used aligned pairs.
-CACHE_SCHEMA_VERSION = 2
+# Cache files with any other version prefix are ignored (never deleted).
+CACHE_SCHEMA_VERSION = 3
 
 
 def file_hash(path) -> str:
     '''Short sha256 hex digest of a file's contents, used in cache keys.'''
-    digest = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for block in iter(lambda: f.read(1 << 20), b''):
-            digest.update(block)
-    return digest.hexdigest()[:16]
+    return content_hash(path)[:16]
 
 
 class PairStore:

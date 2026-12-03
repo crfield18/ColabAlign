@@ -11,25 +11,39 @@ from colabalign.usalign_runner import (
 )
 
 
-def _stdout(length_a=200, length_b=200, aligned=50, distance=3.0):
-    """Full sequences include unaligned termini, just like USalign stdout."""
+def _do_atom(chain, number, icode=" ", altloc=" "):
+    """Columns 13-27 of a PDB ATOM line, as USalign -do prints them."""
+    return f" CA {altloc}ALA {chain}{number:4d}{icode}"
+
+
+def _stdout(length_a=200, length_b=200, aligned=50, distance=3.0, start_a=1, start_b=1,
+            chain_a="A", chain_b="B"):
+    """Full sequences include unaligned termini, just like USalign stdout,
+    and the -do table has USalign's layout."""
     sequence_a = "A" * length_a + "-" * (length_b - aligned)
     sequence_b = "-" * (length_a - aligned) + "G" * length_b
     matches = " " * (length_a - aligned) + ":" * aligned + " " * (length_b - aligned)
     distances = "\n".join(
-        f" CA ALA A {length_a - aligned + index + 1} CA GLY B {index + 1} {distance:.3f}"
+        f"{_do_atom(chain_a, start_a + length_a - aligned + index)}\t"
+        f"{_do_atom(chain_b, start_b + index)}\t{distance:9.3f}"
         for index in range(aligned)
     )
     return (
-        f"Name of Structure_1: a.pdb:A\n"
+        f"Name of Structure_1: a.pdb:A (to be superimposed onto Structure_2)\n"
         f"Name of Structure_2: b.pdb:B\n"
         f"Length of Structure_1: {length_a} residues\n"
-        f"Length of Structure_2: {length_b} residues\n"
-        f"Aligned length= {aligned}, RMSD= 3.00\n"
-        f"TM-score= 0.40000 (normalized by length of Structure_1)\n"
-        f"TM-score= 0.50000 (normalized by length of Structure_2)\n"
-        f"{sequence_a}\n{matches}\n{sequence_b}\n"
+        f"Length of Structure_2: {length_b} residues\n\n"
+        f"Aligned length= {aligned}, RMSD=   3.00, Seq_ID=n_identical/n_aligned= 0.000\n"
+        f"TM-score= 0.40000 (normalized by length of Structure_1: L={length_a}, d0=5.27)\n"
+        f"TM-score= 0.50000 (normalized by length of Structure_2: L={length_b}, d0=5.27)\n"
+        f"(You should use TM-score normalized by length of the reference structure)\n\n"
+        f'(":" denotes residue pairs of d < 5.0 Angstrom, "." denotes other aligned residues)\n'
+        f"{sequence_a}\n{matches}\n{sequence_b}\n\n"
+        f"###############\t###############\t#########\n"
+        f"#Aligned atom 1\tAligned atom 2 \tDistance#\n"
         f"{distances}\n"
+        f"###############\t###############\t#########\n"
+        f"#Total CPU time is  0.01 seconds\n"
     ).encode()
 
 
@@ -138,3 +152,31 @@ def test_parser_incomplete_distance_table_uses_symbol_fallback(missing_distances
     assert entry["weight_length"] == 200
     np.testing.assert_array_equal(entry["weight"], np.ones(50))
     assert (entry["tm_forward"], entry["tm_reverse"]) == (0.4, 0.5)
+
+
+@pytest.mark.parametrize(
+    "start_a, start_b, chain_a, chain_b",
+    [
+        (995, 1, "A", "B"),     # residue numbers of 1000 and above run into the chain ID
+        (-10, -3, "A", "B"),    # negative residue numbers (e.g. tags)
+        (1, 1, " ", "B"),       # blank chain ID
+    ],
+)
+def test_distance_table_is_read_for_any_residue_numbering(start_a, start_b, chain_a, chain_b):
+    entry = parse_usalign_stdout(_stdout(start_a=start_a, start_b=start_b,
+                                         chain_a=chain_a, chain_b=chain_b))
+    np.testing.assert_allclose(entry["weight"], 0.75494, atol=1e-5)
+
+
+def test_distance_table_with_insertion_codes_and_altlocs():
+    lines = _stdout(aligned=3).decode().splitlines()
+    table = lines.index("#Aligned atom 1\tAligned atom 2 \tDistance#")
+    lines[table + 1] = f"{_do_atom('H', 52, icode='A', altloc='B')}\t{_do_atom('L', 7)}\t    3.000"
+    entry = parse_usalign_stdout("\n".join(lines).encode())
+    np.testing.assert_allclose(entry["weight"], 0.75494, atol=1e-5)
+
+
+def test_very_short_alignment_block_is_found():
+    entry = parse_usalign_stdout(_stdout(length_a=3, length_b=3, aligned=3))
+    np.testing.assert_array_equal(entry["res_a"], [0, 1, 2])
+    np.testing.assert_array_equal(entry["res_b"], [0, 1, 2])

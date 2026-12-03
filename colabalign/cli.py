@@ -15,6 +15,17 @@ def _panel_size(text):
         raise ArgumentTypeError(str(error)) from None
 
 
+def _threshold(text):
+    '''argparse type for -t: a number from 0 to 1.'''
+    try:
+        value = float(text)
+    except ValueError:
+        raise ArgumentTypeError(f'{text!r} is not a number') from None
+    if not 0 <= value <= 1:   # also rejects nan
+        raise ArgumentTypeError(f'{text!r} must be between 0 and 1')
+    return value
+
+
 def _fraction(text):
     '''argparse type for -l: a fraction from 0 to MAX_LOW_COVERAGE_FRACTION.'''
     try:
@@ -80,13 +91,13 @@ def build_parser() -> ArgumentParser:
     )
     parser.add_argument(
         '-t', '--threshold',
-        type=float,
+        type=_threshold,
         required=False,
         nargs='+',
         default=None,
         metavar='FLOAT',
         help=(
-            'Set threshold(s) for clustering between 0.01 and 1.00 '
+            'Set threshold(s) for clustering, from 0 to 1 '
             '(Default = 0.20 when -n is not given). Multiple values can be provided.'
         )
     )

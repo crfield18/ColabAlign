@@ -1,32 +1,23 @@
 '''Progressive profile-merge MSA construction and consensus/representative selection.'''
 
-from math import inf
 from pathlib import Path
 from shutil import copyfile
 from collections import Counter
+from textwrap import wrap
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
-from numba import njit as _numba_njit
 from scipy.cluster.hierarchy import linkage
 from scipy.spatial.distance import squareform
 from tqdm.auto import tqdm as tqdm_auto
 
 from .common import extract_sequence, process_context
+from .jit import njit
 
 NEG_INF = -1e9
 
-
-def njit(function):
-    '''Compile with Numba, caching the machine code on disk when possible.
-
-    Numba refuses to cache when neither the package folder nor the user cache
-    folder is writable (e.g. a read-only container); compile per process then.'''
-    try:
-        return _numba_njit(cache=True, nogil=True)(function)
-    except RuntimeError:
-        return _numba_njit(nogil=True)(function)
-
+# MView's protein consensus groups (its default "P1" group map), tested in
+# this order: the first group holding at least the threshold fraction wins.
 MVIEW_LUT = {
     'o': {'S', 'T'},
     'l': {'I', 'L', 'V'},
@@ -90,17 +81,74 @@ def _accumulate_pair_score(score, lut_a, lut_b, res_a, res_b, weight):
 
 def build_score_matrix_sparse(profile_a, profile_b, library):
     '''Build a dense column-vs-column score matrix between two profiles.'''
-    score = np.zeros((len(profile_a), len(profile_b)), dtype=np.float32)
-    luts_a, luts_b = _column_luts(profile_a), _column_luts(profile_b)
+    return _score_from_luts(len(profile_a), len(profile_b),
+                            _column_luts(profile_a), _column_luts(profile_b), library)
 
+
+def _score_from_luts(n_a, n_b, luts_a, luts_b, library):
+    '''Column-vs-column score matrix of two profiles, given their column luts.'''
+    score = np.zeros((n_a, n_b), dtype=np.float32)
     for sid_a, lut_a in luts_a.items():
         for sid_b, lut_b in luts_b.items():
             res_a, res_b, weight = _resolve_pair_entry(sid_a, sid_b, library)
             if res_a is None or len(res_a) == 0:
                 continue
             _accumulate_pair_score(score, lut_a, lut_b, res_a, res_b, weight)
-
     return score
+
+
+def _remap(lut, new_index):
+    '''Move a column lut to new column numbers (new_index[old column]), keeping -1.'''
+    return np.where(lut >= 0, new_index[lut], -1).astype(np.int32)
+
+
+def _realign_one(sid, profile, luts, library, gap_open=6.0,  # pylint: disable=too-many-arguments,too-many-positional-arguments
+                 gap_extend=1.0):
+    '''Take sid out of the profile and align it back to the rest.
+
+    Gives the same profile as merge_profiles(remove_structure(sid, profile),
+    extract_leaf_profile(sid, profile), library), together with the column
+    luts _column_luts would build for it (same arrays, same structure order),
+    but derives the luts from the profile's own luts by renumbering columns
+    rather than rescanning every column of every structure.'''
+    leaf = extract_leaf_profile(sid, profile)
+    rest = remove_structure(sid, profile)
+
+    # Columns that held only sid disappear from the rest of the profile.
+    kept = np.fromiter((not (len(col) == 1 and sid in col) for col in profile),
+                       dtype=bool, count=len(profile))
+    profile_to_rest = np.cumsum(kept) - 1
+    rest_luts = {other: _remap(lut, profile_to_rest)
+                 for other, lut in luts.items() if other != sid}
+    leaf_luts = _column_luts(leaf)
+
+    path = gotoh_align(_score_from_luts(len(rest), len(leaf), rest_luts, leaf_luts, library),
+                       gap_open, gap_extend)
+    merged, rest_to_new, leaf_to_new = [], np.full(len(rest), -1), np.full(len(leaf), -1)
+    for k, (i, j) in enumerate(path):
+        col = {}
+        if i is not None:
+            col.update(rest[i])
+            rest_to_new[i] = k
+        if j is not None:
+            col.update(leaf[j])
+            leaf_to_new[j] = k
+        merged.append(col)
+
+    # _column_luts lists structures by first column, then by position within
+    # that column. The others keep their order (columns keep their order), and
+    # sid, added last to each merged column, follows every structure whose
+    # first column is not after its own.
+    sid_lut = _remap(leaf_luts[sid], leaf_to_new)
+    sid_first = sid_lut[sid_lut >= 0].min()
+    merged_luts = {}
+    for other, lut in rest_luts.items():
+        lut = _remap(lut, rest_to_new)
+        if sid not in merged_luts and lut[lut >= 0].min() > sid_first:
+            merged_luts[sid] = sid_lut
+        merged_luts[other] = lut
+    merged_luts.setdefault(sid, sid_lut)
+    return merged, merged_luts
 
 
 @njit
@@ -203,13 +251,8 @@ def merge_profiles(profile_a, profile_b, library, gap_open=6.0, gap_extend=1.0):
 
 def build_cluster_guide_tree(members, tmmatrix):
     '''Build a hierarchical-clustering guide tree from pairwise TM-scores.'''
-    n = len(members)
-    dist = np.zeros((n, n), dtype=np.float64)
-    for i, a in enumerate(members):
-        for j, b in enumerate(members):
-            if i < j:
-                d = 1.0 - float(tmmatrix.loc[a, b])
-                dist[i, j] = dist[j, i] = max(d, 0.0)
+    # squareform(checks=False) reads only the upper triangle, so the diagonal is ignored.
+    dist = np.clip(1.0 - tmmatrix.loc[members, members].to_numpy(dtype=np.float64), 0.0, None)
     return linkage(squareform(dist, checks=False), method='average')
 
 
@@ -289,10 +332,7 @@ def refine_msa(profile, library, max_passes=3):
         improved = False
         for sid in struct_ids:
             others = [other for other in struct_ids if other != sid]
-            leaf = extract_leaf_profile(sid, current)
-            rest = remove_structure(sid, current)
-            candidate = merge_profiles(rest, leaf, library)
-            candidate_luts = _column_luts(candidate)
+            candidate, candidate_luts = _realign_one(sid, current, current_luts, library)
             if (structure_score(sid, candidate_luts, library, others)
                     > structure_score(sid, current_luts, library, others)):
                 current, current_luts = candidate, candidate_luts
@@ -341,18 +381,13 @@ def _is_match(c1, c2):
 
 def find_nearest_sequence(aligned_sequences, consensus):
     '''Find the aligned sequence with the highest match score against the consensus.'''
-    best = {'record_name': '', 'sequence': '', 'score': -inf, 'max_score': len(consensus)}
-    for name, seq in aligned_sequences.items():
-        score = sum(
-            1 if _is_match(cons_char, seq_char) else -1
-            for cons_char, seq_char in zip(consensus, seq)
-        )
-        if score > best['score']:
-            best = {
-                'record_name': name, 'sequence': seq,
-                'score': score, 'max_score': len(consensus),
-            }
-    return best
+    def score(seq):
+        return sum(1 if _is_match(c, s) else -1 for c, s in zip(consensus, seq))
+
+    # max() keeps the first of equal scores, as before.
+    name, seq = max(aligned_sequences.items(), key=lambda item: score(item[1]))
+    return {'record_name': name, 'sequence': seq, 'score': score(seq),
+            'max_score': len(consensus)}
 
 
 def write_afasta(aligned_sequences, path, width=80):
@@ -360,8 +395,8 @@ def write_afasta(aligned_sequences, path, width=80):
     with open(path, 'w', encoding='utf-8') as f:
         for name, seq in aligned_sequences.items():
             f.write(f'>{name}\n')
-            for i in range(0, len(seq), width):
-                f.write(f'{seq[i:i+width]}\n')
+            # break_on_hyphens=False: '-' is a gap here, not a word break.
+            f.writelines(f'{line}\n' for line in wrap(seq, width, break_on_hyphens=False))
 
 
 
@@ -385,10 +420,7 @@ def _write_cluster_outputs(pdb_dir, cluster_num, threshold, aligned, consensus):
     consensus_path = pdb_dir.joinpath(
         f'threshold_{threshold}_cluster_{cluster_num}_consensus.afasta'
     )
-    with open(consensus_path, 'w', encoding='utf-8') as f:
-        f.write('>consensus\n')
-        for i in range(0, len(consensus), 80):
-            f.write(f'{consensus[i:i+80]}\n')
+    write_afasta({'consensus': consensus}, consensus_path)
 
 
 def _copy_cluster_outputs(source_dir, threshold, cluster_num, target_dir, target_threshold,
@@ -488,11 +520,19 @@ class ClusterConsensus:
                     self.pair_store, sub_tmmatrix, member_files, self.refine,
                 )] = group
             for future in as_completed(futures):
-                representative, cluster_num, threshold_str = future.result()
+                group = futures[future]
                 total_bar.update(1)
+                try:
+                    representative, cluster_num, threshold_str = future.result()
+                except Exception as e:  # pylint: disable=broad-exception-caught
+                    # One failed cluster must not lose every other cluster's result;
+                    # the panel falls back to its medoid (with a warning).
+                    labels = ', '.join(f'{t} cluster {c}' for t, c, *_ in group)
+                    print(f'Warning: could not build the alignment for {labels}: '
+                          f'{type(e).__name__}: {e}')
+                    continue
                 if representative is None:
                     continue
-                group = futures[future]
                 source_dir = group[0][2]
                 for other_threshold, other_num, other_dir, _ in group:
                     if (other_threshold, other_num) != (threshold_str, cluster_num):

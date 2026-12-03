@@ -135,8 +135,15 @@ def test_tar_rejects_path_traversal_and_links(tmp_path):
     assert not any(p.is_symlink() for p in (tmp_path / 'extract').rglob('*'))
 
 
-PDB_A = 'ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C\nEND\n'
-PDB_B = 'ATOM      1  CA  ALA A   1       1.234   0.000   0.000  1.00  0.00           C\nEND\n'
+def _ca_chain(dx=0.0, chain='A', n=3):
+    '''A short CA-only chain (US-align needs at least three residues).'''
+    return ''.join(f'ATOM  {i:5d}  CA  ALA {chain}{i:4d}    '
+                   f'{i * 3.8 + dx:8.3f}{0:8.3f}{0:8.3f}  1.00  0.00           C\n'
+                   for i in range(1, n + 1))
+
+
+PDB_A = _ca_chain() + 'END\n'
+PDB_B = _ca_chain(dx=1.234) + 'END\n'
 
 
 def test_loose_duplicates_get_dup_copies_and_originals_untouched(tmp_path):
@@ -230,16 +237,6 @@ def test_same_size_duplicates_survive_preparation(tmp_path, mode):
     assert sorted(p.name for p in final) == ['ranked_0A.pdb', 'ranked_0_dup1A.pdb']
 
 
-def test_safe_copy_destination_uses_content_not_size(tmp_path):
-    from colabalign.structure_prep import _safe_copy_destination
-    dst, same, diff = tmp_path / 'm.pdb', tmp_path / 's.pdb', tmp_path / 'd.pdb'
-    dst.write_text(PDB_A)
-    same.write_text(PDB_A)
-    diff.write_text(PDB_B)
-    assert _safe_copy_destination(dst, same) == dst
-    assert _safe_copy_destination(dst, diff) == tmp_path / 'm_dup1.pdb'
-
-
 def _two_chain_pdb(dx=0.0):
     lines = []
     for chain in 'AB':
@@ -278,3 +275,103 @@ def test_duplicate_row_without_chains_is_kept_blank():
     expanded = expand_duplicate_rows(rows, {'x.pdb': ['xA'], 'x_dup1.pdb': []})
     assert [(r['name_in_colabalign'], r['identical_to']) for r in expanded] == [
         ('xA', ''), ('', '')]
+
+
+# Chain splitting edge cases
+
+def _prepare(tmp_path, inputs, mode='all', models=None):
+    found, _ = collect_input_models(inputs, tmp_path / 'extract')
+    out = models or tmp_path / 'models'
+    out.mkdir(exist_ok=True)
+    return prepare_models_with_chains(found, out, tmp_path / 'no_beem', mode, 2)
+
+
+def test_blank_chain_id_is_labelled_underscore(tmp_path):
+    (tmp_path / 'in').mkdir()
+    (tmp_path / 'in' / 'model.pdb').write_text(_ca_chain(chain=' ', n=5) + 'END\n')
+    final, chains = _prepare(tmp_path, [tmp_path / 'in'])
+    assert [p.name for p in final] == ['model_.pdb']
+    assert chains == {'model.pdb': ['model_']}
+
+
+def test_only_the_first_model_is_split(tmp_path):
+    (tmp_path / 'in').mkdir()
+    text = ''.join(f'MODEL     {m:4d}\n' + _ca_chain(dx=m, n=4) + 'TER\n' + _ca_chain(dx=m, chain='B', n=4)
+                   + 'ENDMDL\n' for m in (1, 2, 3))
+    (tmp_path / 'in' / 'nmr.pdb').write_text(text + 'END\n')
+    final, _ = _prepare(tmp_path, [tmp_path / 'in'])
+    assert [p.name for p in final] == ['nmrA.pdb', 'nmrB.pdb']
+
+
+def test_first_mode_keeps_the_first_chain_in_file_order(tmp_path):
+    (tmp_path / 'in').mkdir()
+    (tmp_path / 'in' / 'x.pdb').write_text(
+        _ca_chain(chain='B', n=4) + 'TER\n' + _ca_chain(chain='A', dx=1, n=4) + 'END\n')
+    final, chains = _prepare(tmp_path, [tmp_path / 'in'], mode='first')
+    assert [p.name for p in final] == ['xB.pdb'] and chains == {'x.pdb': ['xB']}
+
+
+def test_unalignable_chains_are_skipped(tmp_path, capsys):
+    (tmp_path / 'in').mkdir()
+    ligand = 'HETATM  100  CA  GLY C 901       0.000   0.000   0.000  1.00  0.00           C\n'
+    (tmp_path / 'in' / 'x.pdb').write_text(
+        _ca_chain(chain='A', n=6) + 'TER\n' + _ca_chain(chain='B', n=2) + 'TER\n' + ligand + 'END\n')
+    final, _ = _prepare(tmp_path, [tmp_path / 'in'], mode='first')
+    assert [p.name for p in final] == ['xA.pdb']
+    final, _ = _prepare(tmp_path, [tmp_path / 'in'], mode='all', models=tmp_path / 'm2')
+    assert [p.name for p in final] == ['xA.pdb']
+    out = capsys.readouterr().out
+    assert 'xB.pdb' in out and 'US-align needs at least 3' in out
+    assert 'xC.pdb' in out and 'no amino-acid residues' in out
+
+
+def test_chain_name_clash_within_one_input_gets_a_dup_name(tmp_path):
+    (tmp_path / 'in').mkdir()
+    (tmp_path / 'in' / 'x.pdb').write_text(
+        _ca_chain(chain='a', n=4) + 'TER\n' + _ca_chain(chain='A', dx=2, n=4) + 'END\n')
+    final, chains = _prepare(tmp_path, [tmp_path / 'in'])
+    assert [p.name for p in final] == ['xA.pdb', 'xA_dup1.pdb']
+    assert chains == {'x.pdb': ['xA', 'xA_dup1']}
+
+
+def test_rerun_into_the_same_models_folder_uses_only_this_runs_files(tmp_path):
+    first, second = tmp_path / 'run1', tmp_path / 'run2'
+    for folder in (first, second):
+        folder.mkdir()
+    (first / 'keep.pdb').write_text(PDB_A)
+    (first / 'gone.pdb').write_text(PDB_A)
+    (second / 'keep.pdb').write_text(PDB_B)   # same name, new contents
+    models = tmp_path / 'models'
+    _prepare(tmp_path, [first], models=models)
+    (models / '.colabalign_prep_leftover').mkdir()   # from an interrupted run
+    final, _ = _prepare(tmp_path, [second], models=models)
+    # the changed input replaces its old chain file instead of becoming keepA_dup1
+    assert [p.name for p in final] == ['keepA.pdb']
+    assert '   5.034' in (models / 'keepA.pdb').read_text()
+    assert (models / 'goneA.pdb').exists()     # left alone, but not aligned
+    assert not list(models.glob('.colabalign_prep_*'))
+
+
+def test_unsafe_characters_in_names_are_replaced(tmp_path, capsys):
+    (tmp_path / "5'-end.pdb").write_text(PDB_A)
+    (tmp_path / 'tab\there.pdb').write_text(PDB_B)
+    (tmp_path / 'with space.pdb').write_text(PDB_A)
+    models, rows = collect_input_models([tmp_path], tmp_path / 'extract')
+    assert sorted(m.name for m in models) == ['5_-end.pdb', 'tab_here.pdb', 'with space.pdb']
+    assert rows == []
+    assert "5'-end.pdb will be aligned as 5_-end.pdb" in capsys.readouterr().out
+    # a replaced name that clashes with a real one is reported as a duplicate
+    (tmp_path / '5_-end.pdb').write_text(PDB_B)
+    models, rows = collect_input_models([tmp_path], tmp_path / 'extract2')
+    assert {m.stem for m in models} >= {'5_-end', '5_-end_dup1'}
+    assert sorted(r['input_file_name'] for r in rows) == ["5'-end.pdb", '5_-end.pdb']
+
+
+def test_missing_and_unsupported_inputs_are_reported(tmp_path, capsys):
+    (tmp_path / 'a.pdb').write_text(PDB_A)
+    (tmp_path / 'notes.txt').write_text('x')
+    models, _ = collect_input_models(
+        [tmp_path / 'a.pdb', tmp_path / 'nope.pdb', tmp_path / 'notes.txt'], tmp_path / 'extract')
+    assert [m.name for m in models] == ['a.pdb']
+    out = capsys.readouterr().out
+    assert 'nope.pdb does not exist' in out and 'skipping input' in out and 'notes.txt' in out
